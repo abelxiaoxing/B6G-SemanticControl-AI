@@ -1,2 +1,4 @@
-modelSubmit/
 *pycache*/
+data/
+*.pth
+AdaMuon/
