@@ -1,6 +1,10 @@
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, TensorDataset, DistributedSampler
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.nn.parallel import DistributedDataParallel as DDP
+import os
 from submit_pt.modelDesign import *
 import numpy as np
 import math
@@ -8,8 +12,14 @@ from AdaMuon.opt_config import configure_optimizers
 from rich.progress import Progress, TextColumn, BarColumn, TaskProgressColumn, TimeRemainingColumn
 from rich import print as rich_print
 
+# 初始化分布式训练
+def setup_distributed():
+    dist.init_process_group(backend='nccl')
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    return torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+
 # 统一设备
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+device = setup_distributed() if 'RANK' in os.environ else torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # 系统参数设置
 NUM_UPLINK_SUBCARRIERS = 96 #上行链路子载波数
@@ -125,7 +135,16 @@ def setup_seed(seed):
     np.random.seed(seed)
     torch.backends.cudnn.deterministic = True
     
-setup_seed(3407)
+# 设置随机种子
+def setup_seed(seed, rank=0):
+    torch.manual_seed(seed + rank)
+    torch.cuda.manual_seed_all(seed + rank)
+    np.random.seed(seed + rank)
+    torch.backends.cudnn.deterministic = True
+
+# 获取当前进程的rank
+rank = int(os.environ.get("RANK", 0))
+setup_seed(3407, rank)
 
 # 数据加载
 H_train = np.load('./data/H_train.npy')
@@ -135,13 +154,22 @@ print(H_train.shape)
 NUM_TRAINING_SAMPLES = 500000
 dataset = ChannelDataset(H_train, NUM_TRAINING_SAMPLES)
 BATCH_SIZE = 16
-dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=4)
+
+# 使用DistributedSampler
+if 'RANK' in os.environ:
+    sampler = DistributedSampler(dataset)
+    dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, sampler=sampler, num_workers=4)
+else:
+    dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=4)
 
 # 训练参数
 NUM_EPOCHS = 10  # 根据需要调整
 
 # 模型、优化器和损失函数
 model = link_train().to(device)
+if 'RANK' in os.environ:
+    model = DDP(model, device_ids=[int(os.environ["LOCAL_RANK"])], output_device=int(os.environ["LOCAL_RANK"]), find_unused_parameters=True)
+
 # 使用AdaMuon优化器
 optimizers = configure_optimizers(model.named_parameters(), weight_decay=0.1, learning_rate=6e-4)
 criterion = nn.BCEWithLogitsLoss()
@@ -150,20 +178,31 @@ lr_schedulers = [RampCosineLRSchedule(optimizer, num_ramp_steps=20, num_max_step
 
 # 训练循环
 for epoch in range(NUM_EPOCHS):
+    # 设置sampler的epoch
+    if 'RANK' in os.environ:
+        sampler.set_epoch(epoch)
+        
     model.train()
     total_loss = 0.0
     total_acc = 0.0
     num_batches = 0
     
-    # 创建进度条
-    with Progress(
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        TimeRemainingColumn(),
-    ) as progress:
+    # 创建进度条 (只在主进程中显示)
+    progress = None
+    train_task = None
+    is_main_process = not 'RANK' in os.environ or rank == 0
+    
+    if is_main_process:
+        progress = Progress(
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            TimeRemainingColumn(),
+        )
+        progress.start()
         train_task = progress.add_task(f"[green]Epoch {epoch+1}/{NUM_EPOCHS}", total=len(dataloader))
         
+    try:
         for batch_idx, (h_train, b_data, snr_dl, snr_ul) in enumerate(dataloader):
             # 将数据移到设备上
             h_train = h_train.to(device, dtype=torch.complex64)
@@ -195,17 +234,25 @@ for epoch in range(NUM_EPOCHS):
             num_batches += 1
             
             # 更新进度条
-            progress.update(train_task, advance=1,
-                          description=f"[green]Epoch {epoch+1}/{NUM_EPOCHS}[/green] - Loss: {loss.item():.4f}, Acc: {acc.item():.4f}")
+            if is_main_process:
+                progress.update(train_task, advance=1,
+                              description=f"[green]Epoch {epoch+1}/{NUM_EPOCHS}[/green] - Loss: {loss.item():.4f}, Acc: {acc.item():.4f}")
         
         # 完成一个epoch后计算平均值
         avg_loss = total_loss / num_batches
         avg_acc = total_acc / num_batches
         
         # 显示epoch结果
-        rich_print(f'[bold green]Epoch [{epoch+1}/{NUM_EPOCHS}] finished.[/bold green] Average Loss: {avg_loss:.4f}, Average Acc: {avg_acc:.4f}')
+        if is_main_process:
+            rich_print(f'[bold green]Epoch [{epoch+1}/{NUM_EPOCHS}] finished.[/bold green] Average Loss: {avg_loss:.4f}, Average Acc: {avg_acc:.4f}')
+            
+    finally:
+        # 确保进度条正确关闭
+        if progress:
+            progress.stop()
 
-# 保存模型
-torch.save(model._encoder.state_dict(), './submit_pt/modelSubmit/encoder.pth')
-torch.save(model._transmitter.state_dict(), './submit_pt/modelSubmit/transmitter.pth')
-torch.save(model._receiver.state_dict(), './submit_pt/modelSubmit/receiver.pth')
+# 保存模型 (只在主进程中保存)
+if not 'RANK' in os.environ or rank == 0:
+    torch.save(model.module._encoder.state_dict(), './submit_pt/modelSubmit/encoder.pth')
+    torch.save(model.module._transmitter.state_dict(), './submit_pt/modelSubmit/transmitter.pth')
+    torch.save(model.module._receiver.state_dict(), './submit_pt/modelSubmit/receiver.pth')
