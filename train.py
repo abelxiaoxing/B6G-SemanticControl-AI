@@ -3,7 +3,7 @@ import torch.nn as nn
 from submit_pt.modelDesign import *
 import numpy as np
 import math
-# from AdaMuon.opt_config import configure_optimizers
+from AdaMuon.opt_config import configure_optimizers
 
 # 统一设备
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -108,9 +108,11 @@ print(H_train.shape)
 BATCH_SIZE = 128
 NUM_TRAINING_ITERATIONS = 500000
 model = link_train().to(device)
-optimizer = torch.optim.AdamW(model.parameters(), weight_decay=0.1, lr=1e-4)
+# 使用AdaMuon优化器
+optimizers = configure_optimizers(model.named_parameters(), weight_decay=0.1, learning_rate=1e-4)
 criterion = nn.BCEWithLogitsLoss()
-lr_scheduler = RampCosineLRSchedule(optimizer, num_ramp_steps=20, num_max_steps=NUM_TRAINING_ITERATIONS)
+# 为每个优化器创建学习率调度器
+lr_schedulers = [RampCosineLRSchedule(optimizer, num_ramp_steps=20, num_max_steps=NUM_TRAINING_ITERATIONS) for optimizer in optimizers]
 
 for i in range(NUM_TRAINING_ITERATIONS):
     b_data = torch.randint(0, 2, (BATCH_SIZE, NUM_MAX_BITS), dtype=torch.float32, device=device)
@@ -124,11 +126,15 @@ for i in range(NUM_TRAINING_ITERATIONS):
     llr = model(h_train, b_data, snr_dl, snr_ul)
     # loss = criterion(llr, b_data)
     loss = criterion(llr, b_data[:, :llr.shape[1]])
-    optimizer.zero_grad()
+    # 为所有优化器清零梯度
+    for optimizer in optimizers:
+        optimizer.zero_grad()
     loss.requires_grad_(True)
     loss.backward()
-    optimizer.step()
-    lr_scheduler.step()
+    # 执行所有优化器的步骤
+    for optimizer, lr_scheduler in zip(optimizers, lr_schedulers):
+        optimizer.step()
+        lr_scheduler.step()
     # acc = ((llr >= 0).float() == b_data.float()).sum() / llr.numel()
     acc = ((llr >= 0).float() == b_data[:, :llr.shape[1]].float()).sum() / llr.shape[0]/ llr.shape[1]
     print(f'迭代 {i}/{NUM_TRAINING_ITERATIONS}  损失: {loss.item():.4f} 准确率: {acc.item():.4f}')
