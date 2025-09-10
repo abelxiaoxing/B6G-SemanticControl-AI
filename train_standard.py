@@ -1,0 +1,198 @@
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+from submit_pt.modelDesign import *
+import numpy as np
+import math
+from AdaMuon.opt_config import configure_optimizers
+
+# 统一设备
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# 系统参数设置
+NUM_UPLINK_SUBCARRIERS = 96 #上行链路子载波数
+NUM_UPLINK_SYMBOLS = 1 #上行链路符号数
+
+NUM_DOWNLINK_DATA_SUBCARRIERS = 144 #下行链路数据子载波数
+NUM_DOWNLINK_DATA_SYMBOLS = 1 #下行链路数据符号数
+NUM_DOWNLINK_CTRL_BITS = 5 #下行链路控制位数
+NUM_DOWNLINK_TX = 32 #下行链路天线数
+NUM_DOWNLINK_RX = 4 #下行链路天线数
+
+SEPARATE_REAL_IMAG = 2 #分离实部和虚部
+NUM_MAX_BITS = NUM_DOWNLINK_DATA_SUBCARRIERS * NUM_DOWNLINK_DATA_SYMBOLS * 32 #最大比特数
+
+SNR_DL_RANGE = [-20, 20] #下行链路信噪比范围
+SNR_UL_RANGE = [-20, 0] #上行链路信噪比范围
+
+# 自定义数据集类
+class ChannelDataset(torch.utils.data.Dataset):
+    def __init__(self, h_data, num_samples):
+        self.h_data = h_data
+        self.num_samples = num_samples
+        
+    def __len__(self):
+        return self.num_samples
+    
+    def __getitem__(self, idx):
+        # 随机选择一个信道样本
+        h_sample = self.h_data[np.random.choice(self.h_data.shape[0], 1, replace=False)].squeeze(0)
+        # 生成随机数据
+        b_data = torch.randint(0, 2, (NUM_MAX_BITS,), dtype=torch.float32)
+        # 生成随机信噪比
+        snr_dl = torch.randn(1) * (SNR_DL_RANGE[1] - SNR_DL_RANGE[0]) + SNR_DL_RANGE[0]
+        snr_ul = torch.randn(1) * (SNR_UL_RANGE[1] - SNR_UL_RANGE[0]) + SNR_UL_RANGE[0]
+        # 转换为标量
+        snr_dl = snr_dl.item()
+        snr_ul = snr_ul.item()
+        
+        return torch.tensor(h_sample, dtype=torch.complex64), b_data, torch.tensor(snr_dl, dtype=torch.float32), torch.tensor(snr_ul, dtype=torch.float32)
+
+# 链路定义
+class link_train(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self._encoder = Encoder()
+        self._transmitter = Transmitter()
+        self._receiver = Receiver()
+
+        self._num_uplink_subcarriers = NUM_UPLINK_SUBCARRIERS
+        self._num_uplink_symbols = NUM_UPLINK_SYMBOLS
+        self._num_downlink_data_subcarriers = NUM_DOWNLINK_DATA_SUBCARRIERS
+        self._num_downlink_data_symbols = NUM_DOWNLINK_DATA_SYMBOLS
+        self._num_downlink_ctrl_bits = NUM_DOWNLINK_CTRL_BITS
+        self._num_downlink_tx = NUM_DOWNLINK_TX
+
+    def forward(self, h_train, b_data, snr_dl, snr_ul):
+        batch_size = h_train.shape[0]
+        H = h_train
+        # 上行链路
+        # 上行链路传输
+        U = self._encoder(H, snr_dl)
+        # 上行链路归一化
+        energy = torch.mean(torch.abs(U) ** 2, dim=1, keepdim=True)
+        U = U / torch.sqrt(energy)
+        # 上行链路信道
+        g = torch.complex(torch.randn_like(U, dtype=torch.float32) / np.sqrt(2), torch.randn_like(U, dtype=torch.float32) / np.sqrt(2))
+        n_ul = g * torch.sqrt(torch.reshape(10 ** (-snr_ul / 10.0), [-1, 1]))
+        I = U + n_ul
+
+        # 下行链路传输
+        X, b_ctrl = self._transmitter(b_data, I, snr_dl)
+        # 维度检查
+        if not torch.all(torch.eq(b_ctrl, b_ctrl * b_ctrl)):
+            raise AssertionError("控制位格式错误!")
+        # 下行链路归一化
+        energy = torch.mean(torch.sum(torch.abs(X) ** 2, dim=1, keepdim=True), dim=(1, 2, 3), keepdim=True)
+        X = X / torch.sqrt(energy)
+        # 下行链路信道
+        X = X.unsqueeze(1)
+        Y = torch.sum(H * X, dim=2)
+        g = torch.complex(torch.randn_like(Y, dtype=torch.float32) / np.sqrt(2), torch.randn_like(Y, dtype=torch.float32) / np.sqrt(2))
+        n_dl = g * torch.sqrt(torch.reshape(10 ** (-snr_dl / 10.0), [-1, 1, 1, 1]))
+        Y = Y + n_dl
+        # 下行链路接收
+        c_data = self._receiver(Y, H, b_ctrl, snr_dl)
+
+        return c_data
+
+class RampCosineLRSchedule(torch.optim.lr_scheduler.LambdaLR):
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        num_ramp_steps: int,
+        num_max_steps: int,
+        min_val: float = 1e-12,
+    ):
+        self._num_ramp_steps = num_ramp_steps
+        self._max_steps = num_max_steps
+        self._min_val = min_val
+
+        def step_fn(step):
+            if step < num_ramp_steps:
+                return max(min(step / num_ramp_steps, 1.0), min_val)
+            else:
+                angle = (step - num_ramp_steps) / num_max_steps * math.pi / 2
+                return max(math.cos(angle), min_val)
+
+        super().__init__(optimizer=optimizer, lr_lambda=step_fn)
+         
+def setup_seed(seed):
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+    torch.backends.cudnn.deterministic = True
+    
+setup_seed(3407)
+
+# 数据加载
+H_train = np.load('./data/H_train.npy')
+print(H_train.shape)
+
+# 创建数据集和数据加载器
+NUM_TRAINING_SAMPLES = 500000
+dataset = ChannelDataset(H_train, NUM_TRAINING_SAMPLES)
+BATCH_SIZE = 16
+dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=4)
+
+# 训练参数
+NUM_EPOCHS = 10  # 根据需要调整
+
+# 模型、优化器和损失函数
+model = link_train().to(device)
+# 使用AdaMuon优化器
+optimizers = configure_optimizers(model.named_parameters(), weight_decay=0.1, learning_rate=6e-4)
+criterion = nn.BCEWithLogitsLoss()
+# 为每个优化器创建学习率调度器
+lr_schedulers = [RampCosineLRSchedule(optimizer, num_ramp_steps=20, num_max_steps=NUM_TRAINING_SAMPLES//BATCH_SIZE*NUM_EPOCHS) for optimizer in optimizers]
+
+# 训练循环
+for epoch in range(NUM_EPOCHS):
+    model.train()
+    total_loss = 0.0
+    total_acc = 0.0
+    num_batches = 0
+    
+    for batch_idx, (h_train, b_data, snr_dl, snr_ul) in enumerate(dataloader):
+        # 将数据移到设备上
+        h_train = h_train.to(device, dtype=torch.complex64)
+        b_data = b_data.to(device, dtype=torch.float32)
+        snr_dl = snr_dl.to(device, dtype=torch.float32)
+        snr_ul = snr_ul.to(device, dtype=torch.float32)
+        
+        # 前向传播
+        llr = model(h_train, b_data, snr_dl, snr_ul)
+        
+        # 计算损失
+        loss = criterion(llr, b_data[:, :llr.shape[1]])
+        
+        # 反向传播和优化
+        # 为所有优化器清零梯度
+        for optimizer in optimizers:
+            optimizer.zero_grad()
+        loss.backward()
+        # 执行所有优化器的步骤
+        for optimizer, lr_scheduler in zip(optimizers, lr_schedulers):
+            optimizer.step()
+            lr_scheduler.step()
+            
+        # 计算准确率
+        acc = ((llr >= 0).float() == b_data[:, :llr.shape[1]].float()).sum() / (llr.shape[0] * llr.shape[1])
+        
+        total_loss += loss.item()
+        total_acc += acc.item()
+        num_batches += 1
+        
+        # 打印批次信息
+        if batch_idx % 100 == 0:
+            print(f'Epoch [{epoch+1}/{NUM_EPOCHS}], Batch [{batch_idx}], Loss: {loss.item():.4f}, Acc: {acc.item():.4f}')
+    
+    # 打印每轮平均损失和准确率
+    avg_loss = total_loss / num_batches
+    avg_acc = total_acc / num_batches
+    print(f'Epoch [{epoch+1}/{NUM_EPOCHS}] finished. Average Loss: {avg_loss:.4f}, Average Acc: {avg_acc:.4f}')
+
+# 保存模型
+torch.save(model._encoder.state_dict(), './submit_pt/modelSubmit/encoder.pth')
+torch.save(model._transmitter.state_dict(), './submit_pt/modelSubmit/transmitter.pth')
+torch.save(model._receiver.state_dict(), './submit_pt/modelSubmit/receiver.pth')

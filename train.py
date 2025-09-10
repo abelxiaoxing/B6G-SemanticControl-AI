@@ -105,11 +105,11 @@ H_train = np.load('./data/H_train.npy')
 print(H_train.shape)
 
 # 训练
-BATCH_SIZE = 128
+BATCH_SIZE = 16
 NUM_TRAINING_ITERATIONS = 500000
 model = link_train().to(device)
 # 使用AdaMuon优化器
-optimizers = configure_optimizers(model.named_parameters(), weight_decay=0.1, learning_rate=1e-4)
+optimizers = configure_optimizers(model.named_parameters(), weight_decay=0.1, learning_rate=6e-4)
 criterion = nn.BCEWithLogitsLoss()
 # 为每个优化器创建学习率调度器
 lr_schedulers = [RampCosineLRSchedule(optimizer, num_ramp_steps=20, num_max_steps=NUM_TRAINING_ITERATIONS) for optimizer in optimizers]
@@ -117,11 +117,8 @@ lr_schedulers = [RampCosineLRSchedule(optimizer, num_ramp_steps=20, num_max_step
 for i in range(NUM_TRAINING_ITERATIONS):
     b_data = torch.randint(0, 2, (BATCH_SIZE, NUM_MAX_BITS), dtype=torch.float32, device=device)
     h_train = torch.tensor(H_train[np.random.choice(H_train.shape[0], BATCH_SIZE, replace=False)]).to(device)
-    # snr_dl = torch.randn(BATCH_SIZE, device=device) * (SNR_DL_RANGE[1] - SNR_DL_RANGE[0]) + SNR_DL_RANGE[0]
-    # snr_ul = torch.randn(BATCH_SIZE, device=device) * (SNR_UL_RANGE[1] - SNR_UL_RANGE[0]) + SNR_UL_RANGE[0]
-    # 临时设置为无噪声：SNR 设置为极大值（如 1000 dB）
-    snr_dl = torch.full((BATCH_SIZE,), 1000.0, device=device)
-    snr_ul = torch.full((BATCH_SIZE,), 1000.0, device=device)
+    snr_dl = torch.randn(BATCH_SIZE, device=device) * (SNR_DL_RANGE[1] - SNR_DL_RANGE[0]) + SNR_DL_RANGE[0]
+    snr_ul = torch.randn(BATCH_SIZE, device=device) * (SNR_UL_RANGE[1] - SNR_UL_RANGE[0]) + SNR_UL_RANGE[0]
 
     llr = model(h_train, b_data, snr_dl, snr_ul)
     # loss = criterion(llr, b_data)
