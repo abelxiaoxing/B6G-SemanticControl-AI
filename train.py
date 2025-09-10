@@ -1,12 +1,26 @@
 import torch
 import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset, DistributedSampler
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.nn.parallel import DistributedDataParallel as DDP
+import os
 from submit_pt.modelDesign import *
 import numpy as np
 import math
 from AdaMuon.opt_config import configure_optimizers
+from rich.progress import Progress, TextColumn, BarColumn, TaskProgressColumn, TimeRemainingColumn
+from rich import print as rich_print
+
+# 初始化分布式训练
+def setup_distributed():
+    dist.init_process_group(backend='nccl')
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    return torch.device("cuda", int(os.environ["LOCAL_RANK"]))
 
 # 统一设备
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+device = setup_distributed() if 'RANK' in os.environ else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
 # 系统参数设置
 NUM_UPLINK_SUBCARRIERS = 96 #上行链路子载波数
 NUM_UPLINK_SYMBOLS = 1 #上行链路符号数
@@ -23,6 +37,28 @@ NUM_MAX_BITS = NUM_DOWNLINK_DATA_SUBCARRIERS * NUM_DOWNLINK_DATA_SYMBOLS * 32 #�
 SNR_DL_RANGE = [-20, 20] #下行链路信噪比范围
 SNR_UL_RANGE = [-20, 0] #上行链路信噪比范围
 
+# 自定义数据集类
+class ChannelDataset(torch.utils.data.Dataset):
+    def __init__(self, h_data, num_samples):
+        self.h_data = h_data
+        self.num_samples = num_samples
+        
+    def __len__(self):
+        return self.num_samples
+    
+    def __getitem__(self, idx):
+        # 随机选择一个信道样本
+        h_sample = self.h_data[np.random.choice(self.h_data.shape[0], 1, replace=False)].squeeze(0)
+        # 生成随机数据
+        b_data = torch.randint(0, 2, (NUM_MAX_BITS,), dtype=torch.float32)
+        # 生成随机信噪比
+        snr_dl = torch.randn(1) * (SNR_DL_RANGE[1] - SNR_DL_RANGE[0]) + SNR_DL_RANGE[0]
+        snr_ul = torch.randn(1) * (SNR_UL_RANGE[1] - SNR_UL_RANGE[0]) + SNR_UL_RANGE[0]
+        # 转换为标量
+        snr_dl = snr_dl.item()
+        snr_ul = snr_ul.item()
+        
+        return torch.tensor(h_sample, dtype=torch.complex64), b_data, torch.tensor(snr_dl, dtype=torch.float32), torch.tensor(snr_ul, dtype=torch.float32)
 
 # 链路定义
 class link_train(nn.Module):
@@ -99,43 +135,124 @@ def setup_seed(seed):
     np.random.seed(seed)
     torch.backends.cudnn.deterministic = True
     
-setup_seed(3407)
+# 设置随机种子
+def setup_seed(seed, rank=0):
+    torch.manual_seed(seed + rank)
+    torch.cuda.manual_seed_all(seed + rank)
+    np.random.seed(seed + rank)
+    torch.backends.cudnn.deterministic = True
+
+# 获取当前进程的rank
+rank = int(os.environ.get("RANK", 0))
+setup_seed(3407, rank)
+
 # 数据加载
 H_train = np.load('./data/H_train.npy')
 print(H_train.shape)
 
-# 训练
+# 创建数据集和数据加载器
+NUM_TRAINING_SAMPLES = 500000
+dataset = ChannelDataset(H_train, NUM_TRAINING_SAMPLES)
 BATCH_SIZE = 16
-NUM_TRAINING_ITERATIONS = 500000
+
+# 使用DistributedSampler
+if 'RANK' in os.environ:
+    sampler = DistributedSampler(dataset)
+    dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, sampler=sampler, num_workers=4)
+else:
+    dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=4)
+
+# 训练参数
+NUM_EPOCHS = 10  # 根据需要调整
+
+# 模型、优化器和损失函数
 model = link_train().to(device)
+if 'RANK' in os.environ:
+    model = DDP(model, device_ids=[int(os.environ["LOCAL_RANK"])], output_device=int(os.environ["LOCAL_RANK"]), find_unused_parameters=True)
+
 # 使用AdaMuon优化器
 optimizers = configure_optimizers(model.named_parameters(), weight_decay=0.1, learning_rate=6e-4)
 criterion = nn.BCEWithLogitsLoss()
 # 为每个优化器创建学习率调度器
-lr_schedulers = [RampCosineLRSchedule(optimizer, num_ramp_steps=20, num_max_steps=NUM_TRAINING_ITERATIONS) for optimizer in optimizers]
+lr_schedulers = [RampCosineLRSchedule(optimizer, num_ramp_steps=20, num_max_steps=NUM_TRAINING_SAMPLES//BATCH_SIZE*NUM_EPOCHS) for optimizer in optimizers]
 
-for i in range(NUM_TRAINING_ITERATIONS):
-    b_data = torch.randint(0, 2, (BATCH_SIZE, NUM_MAX_BITS), dtype=torch.float32, device=device)
-    h_train = torch.tensor(H_train[np.random.choice(H_train.shape[0], BATCH_SIZE, replace=False)]).to(device)
-    snr_dl = torch.randn(BATCH_SIZE, device=device) * (SNR_DL_RANGE[1] - SNR_DL_RANGE[0]) + SNR_DL_RANGE[0]
-    snr_ul = torch.randn(BATCH_SIZE, device=device) * (SNR_UL_RANGE[1] - SNR_UL_RANGE[0]) + SNR_UL_RANGE[0]
+# 训练循环
+for epoch in range(NUM_EPOCHS):
+    # 设置sampler的epoch
+    if 'RANK' in os.environ:
+        sampler.set_epoch(epoch)
+        
+    model.train()
+    total_loss = 0.0
+    total_acc = 0.0
+    num_batches = 0
+    
+    # 创建进度条 (只在主进程中显示)
+    progress = None
+    train_task = None
+    is_main_process = not 'RANK' in os.environ or rank == 0
+    
+    if is_main_process:
+        progress = Progress(
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            TimeRemainingColumn(),
+        )
+        progress.start()
+        train_task = progress.add_task(f"[green]Epoch {epoch+1}/{NUM_EPOCHS}", total=len(dataloader))
+        
+    try:
+        for batch_idx, (h_train, b_data, snr_dl, snr_ul) in enumerate(dataloader):
+            # 将数据移到设备上
+            h_train = h_train.to(device, dtype=torch.complex64)
+            b_data = b_data.to(device, dtype=torch.float32)
+            snr_dl = snr_dl.to(device, dtype=torch.float32)
+            snr_ul = snr_ul.to(device, dtype=torch.float32)
+            
+            # 前向传播
+            llr = model(h_train, b_data, snr_dl, snr_ul)
+            
+            # 计算损失
+            loss = criterion(llr, b_data[:, :llr.shape[1]])
+            
+            # 反向传播和优化
+            # 为所有优化器清零梯度
+            for optimizer in optimizers:
+                optimizer.zero_grad()
+            loss.backward()
+            # 执行所有优化器的步骤
+            for optimizer, lr_scheduler in zip(optimizers, lr_schedulers):
+                optimizer.step()
+                lr_scheduler.step()
+                
+            # 计算准确率
+            acc = ((llr >= 0).float() == b_data[:, :llr.shape[1]].float()).sum() / (llr.shape[0] * llr.shape[1])
+            
+            total_loss += loss.item()
+            total_acc += acc.item()
+            num_batches += 1
+            
+            # 更新进度条
+            if is_main_process:
+                progress.update(train_task, advance=1,
+                              description=f"[green]Epoch {epoch+1}/{NUM_EPOCHS}[/green] - Loss: {loss.item():.4f}, Acc: {acc.item():.4f}")
+        
+        # 完成一个epoch后计算平均值
+        avg_loss = total_loss / num_batches
+        avg_acc = total_acc / num_batches
+        
+        # 显示epoch结果
+        if is_main_process:
+            rich_print(f'[bold green]Epoch [{epoch+1}/{NUM_EPOCHS}] finished.[/bold green] Average Loss: {avg_loss:.4f}, Average Acc: {avg_acc:.4f}')
+            
+    finally:
+        # 确保进度条正确关闭
+        if progress:
+            progress.stop()
 
-    llr = model(h_train, b_data, snr_dl, snr_ul)
-    # loss = criterion(llr, b_data)
-    loss = criterion(llr, b_data[:, :llr.shape[1]])
-    # 为所有优化器清零梯度
-    for optimizer in optimizers:
-        optimizer.zero_grad()
-    loss.requires_grad_(True)
-    loss.backward()
-    # 执行所有优化器的步骤
-    for optimizer, lr_scheduler in zip(optimizers, lr_schedulers):
-        optimizer.step()
-        lr_scheduler.step()
-    # acc = ((llr >= 0).float() == b_data.float()).sum() / llr.numel()
-    acc = ((llr >= 0).float() == b_data[:, :llr.shape[1]].float()).sum() / llr.shape[0]/ llr.shape[1]
-    print(f'迭代 {i}/{NUM_TRAINING_ITERATIONS}  损失: {loss.item():.4f} 准确率: {acc.item():.4f}')
-
-torch.save(model._encoder.state_dict(), './submit_pt/modelSubmit/encoder.pth')
-torch.save(model._transmitter.state_dict(), './submit_pt/modelSubmit/transmitter.pth')
-torch.save(model._receiver.state_dict(), './submit_pt/modelSubmit/receiver.pth')
+# 保存模型 (只在主进程中保存)
+if not 'RANK' in os.environ or rank == 0:
+    torch.save(model.module._encoder.state_dict(), './submit_pt/modelSubmit/encoder.pth')
+    torch.save(model.module._transmitter.state_dict(), './submit_pt/modelSubmit/transmitter.pth')
+    torch.save(model.module._receiver.state_dict(), './submit_pt/modelSubmit/receiver.pth')
