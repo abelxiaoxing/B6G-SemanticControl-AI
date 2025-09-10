@@ -5,6 +5,8 @@ from submit_pt.modelDesign import *
 import numpy as np
 import math
 from AdaMuon.opt_config import configure_optimizers
+from rich.progress import Progress, TextColumn, BarColumn, TaskProgressColumn, TimeRemainingColumn
+from rich import print as rich_print
 
 # 统一设备
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -153,44 +155,55 @@ for epoch in range(NUM_EPOCHS):
     total_acc = 0.0
     num_batches = 0
     
-    for batch_idx, (h_train, b_data, snr_dl, snr_ul) in enumerate(dataloader):
-        # 将数据移到设备上
-        h_train = h_train.to(device, dtype=torch.complex64)
-        b_data = b_data.to(device, dtype=torch.float32)
-        snr_dl = snr_dl.to(device, dtype=torch.float32)
-        snr_ul = snr_ul.to(device, dtype=torch.float32)
+    # 创建进度条
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        TimeRemainingColumn(),
+    ) as progress:
+        train_task = progress.add_task(f"[green]Epoch {epoch+1}/{NUM_EPOCHS}", total=len(dataloader))
         
-        # 前向传播
-        llr = model(h_train, b_data, snr_dl, snr_ul)
-        
-        # 计算损失
-        loss = criterion(llr, b_data[:, :llr.shape[1]])
-        
-        # 反向传播和优化
-        # 为所有优化器清零梯度
-        for optimizer in optimizers:
-            optimizer.zero_grad()
-        loss.backward()
-        # 执行所有优化器的步骤
-        for optimizer, lr_scheduler in zip(optimizers, lr_schedulers):
-            optimizer.step()
-            lr_scheduler.step()
+        for batch_idx, (h_train, b_data, snr_dl, snr_ul) in enumerate(dataloader):
+            # 将数据移到设备上
+            h_train = h_train.to(device, dtype=torch.complex64)
+            b_data = b_data.to(device, dtype=torch.float32)
+            snr_dl = snr_dl.to(device, dtype=torch.float32)
+            snr_ul = snr_ul.to(device, dtype=torch.float32)
             
-        # 计算准确率
-        acc = ((llr >= 0).float() == b_data[:, :llr.shape[1]].float()).sum() / (llr.shape[0] * llr.shape[1])
+            # 前向传播
+            llr = model(h_train, b_data, snr_dl, snr_ul)
+            
+            # 计算损失
+            loss = criterion(llr, b_data[:, :llr.shape[1]])
+            
+            # 反向传播和优化
+            # 为所有优化器清零梯度
+            for optimizer in optimizers:
+                optimizer.zero_grad()
+            loss.backward()
+            # 执行所有优化器的步骤
+            for optimizer, lr_scheduler in zip(optimizers, lr_schedulers):
+                optimizer.step()
+                lr_scheduler.step()
+                
+            # 计算准确率
+            acc = ((llr >= 0).float() == b_data[:, :llr.shape[1]].float()).sum() / (llr.shape[0] * llr.shape[1])
+            
+            total_loss += loss.item()
+            total_acc += acc.item()
+            num_batches += 1
+            
+            # 更新进度条
+            progress.update(train_task, advance=1,
+                          description=f"[green]Epoch {epoch+1}/{NUM_EPOCHS}[/green] - Loss: {loss.item():.4f}, Acc: {acc.item():.4f}")
         
-        total_loss += loss.item()
-        total_acc += acc.item()
-        num_batches += 1
+        # 完成一个epoch后计算平均值
+        avg_loss = total_loss / num_batches
+        avg_acc = total_acc / num_batches
         
-        # 打印批次信息
-        if batch_idx % 100 == 0:
-            print(f'Epoch [{epoch+1}/{NUM_EPOCHS}], Batch [{batch_idx}], Loss: {loss.item():.4f}, Acc: {acc.item():.4f}')
-    
-    # 打印每轮平均损失和准确率
-    avg_loss = total_loss / num_batches
-    avg_acc = total_acc / num_batches
-    print(f'Epoch [{epoch+1}/{NUM_EPOCHS}] finished. Average Loss: {avg_loss:.4f}, Average Acc: {avg_acc:.4f}')
+        # 显示epoch结果
+        rich_print(f'[bold green]Epoch [{epoch+1}/{NUM_EPOCHS}] finished.[/bold green] Average Loss: {avg_loss:.4f}, Average Acc: {avg_acc:.4f}')
 
 # 保存模型
 torch.save(model._encoder.state_dict(), './submit_pt/modelSubmit/encoder.pth')
