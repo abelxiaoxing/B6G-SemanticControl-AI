@@ -57,7 +57,7 @@ class ChannelDataset(torch.utils.data.Dataset):
         # 转换为标量
         # snr_dl = torch.tensor(snr_dl.item(), dtype=torch.float32)
         # snr_ul = torch.tensor(snr_ul.item(), dtype=torch.float32)
-        # 改为几乎没有噪声
+        # 几乎没有噪声
         snr_dl = torch.tensor(100.0, dtype=torch.float32)
         snr_ul = torch.tensor(100.0, dtype=torch.float32)
 
