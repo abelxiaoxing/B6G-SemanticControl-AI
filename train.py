@@ -166,7 +166,7 @@ else:
     dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=4)
 
 # 训练参数
-NUM_EPOCHS = 10  # 根据需要调整
+NUM_EPOCHS = 1
 
 # 模型、优化器和损失函数
 model = link_train().to(device)
