@@ -42,23 +42,26 @@ class ChannelDataset(torch.utils.data.Dataset):
     def __init__(self, h_data, num_samples):
         self.h_data = h_data
         self.num_samples = num_samples
-        
+
     def __len__(self):
         return self.num_samples
-    
+
     def __getitem__(self, idx):
         # 随机选择一个信道样本
         h_sample = self.h_data[np.random.choice(self.h_data.shape[0], 1, replace=False)].squeeze(0)
         # 生成随机数据
         b_data = torch.randint(0, 2, (NUM_MAX_BITS,), dtype=torch.float32)
-        # 生成随机信噪比
-        snr_dl = torch.randn(1) * (SNR_DL_RANGE[1] - SNR_DL_RANGE[0]) + SNR_DL_RANGE[0]
-        snr_ul = torch.randn(1) * (SNR_UL_RANGE[1] - SNR_UL_RANGE[0]) + SNR_UL_RANGE[0]
+        # 注释掉原本随机信噪比
+        # snr_dl = torch.randn(1) * (SNR_DL_RANGE[1] - SNR_DL_RANGE[0]) + SNR_DL_RANGE[0]
+        # snr_ul = torch.randn(1) * (SNR_UL_RANGE[1] - SNR_UL_RANGE[0]) + SNR_UL_RANGE[0]
         # 转换为标量
-        snr_dl = snr_dl.item()
-        snr_ul = snr_ul.item()
-        
-        return torch.tensor(h_sample, dtype=torch.complex64), b_data, torch.tensor(snr_dl, dtype=torch.float32), torch.tensor(snr_ul, dtype=torch.float32)
+        # snr_dl = torch.tensor(snr_dl.item(), dtype=torch.float32)
+        # snr_ul = torch.tensor(snr_ul.item(), dtype=torch.float32)
+        # 改为几乎没有噪声
+        snr_dl = torch.tensor(100.0, dtype=torch.float32)
+        snr_ul = torch.tensor(100.0, dtype=torch.float32)
+
+        return torch.tensor(h_sample, dtype=torch.complex64), b_data, snr_dl, snr_ul
 
 # 链路定义
 class link_train(nn.Module):
@@ -128,13 +131,13 @@ class RampCosineLRSchedule(torch.optim.lr_scheduler.LambdaLR):
                 return max(math.cos(angle), min_val)
 
         super().__init__(optimizer=optimizer, lr_lambda=step_fn)
-         
+
 def setup_seed(seed):
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     np.random.seed(seed)
     torch.backends.cudnn.deterministic = True
-    
+
 # 设置随机种子
 def setup_seed(seed, rank=0):
     torch.manual_seed(seed + rank)
@@ -181,17 +184,17 @@ for epoch in range(NUM_EPOCHS):
     # 设置sampler的epoch
     if 'RANK' in os.environ:
         sampler.set_epoch(epoch)
-        
+
     model.train()
     total_loss = 0.0
     total_acc = 0.0
     num_batches = 0
-    
+
     # 创建进度条 (只在主进程中显示)
     progress = None
     train_task = None
     is_main_process = not 'RANK' in os.environ or rank == 0
-    
+
     if is_main_process:
         progress = Progress(
             TextColumn("[progress.description]{task.description}"),
@@ -201,7 +204,7 @@ for epoch in range(NUM_EPOCHS):
         )
         progress.start()
         train_task = progress.add_task(f"[green]Epoch {epoch+1}/{NUM_EPOCHS}", total=len(dataloader))
-        
+
     try:
         for batch_idx, (h_train, b_data, snr_dl, snr_ul) in enumerate(dataloader):
             # 将数据移到设备上
@@ -209,13 +212,13 @@ for epoch in range(NUM_EPOCHS):
             b_data = b_data.to(device, dtype=torch.float32)
             snr_dl = snr_dl.to(device, dtype=torch.float32)
             snr_ul = snr_ul.to(device, dtype=torch.float32)
-            
+
             # 前向传播
             llr = model(h_train, b_data, snr_dl, snr_ul)
-            
+
             # 计算损失
             loss = criterion(llr, b_data[:, :llr.shape[1]])
-            
+
             # 反向传播和优化
             # 为所有优化器清零梯度
             for optimizer in optimizers:
@@ -225,27 +228,27 @@ for epoch in range(NUM_EPOCHS):
             for optimizer, lr_scheduler in zip(optimizers, lr_schedulers):
                 optimizer.step()
                 lr_scheduler.step()
-                
+
             # 计算准确率
             acc = ((llr >= 0).float() == b_data[:, :llr.shape[1]].float()).sum() / (llr.shape[0] * llr.shape[1])
-            
+
             total_loss += loss.item()
             total_acc += acc.item()
             num_batches += 1
-            
+
             # 更新进度条
             if is_main_process:
                 progress.update(train_task, advance=1,
                               description=f"[green]Epoch {epoch+1}/{NUM_EPOCHS}[/green] - Loss: {loss.item():.4f}, Acc: {acc.item():.4f}")
-        
+
         # 完成一个epoch后计算平均值
         avg_loss = total_loss / num_batches
         avg_acc = total_acc / num_batches
-        
+
         # 显示epoch结果
         if is_main_process:
             rich_print(f'[bold green]Epoch [{epoch+1}/{NUM_EPOCHS}] finished.[/bold green] Average Loss: {avg_loss:.4f}, Average Acc: {avg_acc:.4f}')
-            
+
     finally:
         # 确保进度条正确关闭
         if progress:
