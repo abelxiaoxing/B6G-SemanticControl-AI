@@ -39,9 +39,18 @@ SNR_UL_RANGE = [-20, 0] #上行链路信噪比范围
 
 # 自定义数据集类
 class ChannelDataset(torch.utils.data.Dataset):
-    def __init__(self, h_data, num_samples):
+    def __init__(self, h_data, num_samples, curriculum_phase=0):
         self.h_data = h_data
         self.num_samples = num_samples
+        self.curriculum_phase = curriculum_phase
+        # 定义不同阶段的信噪比范围
+        self.snr_ranges = [
+            [10, 20],    # 第0阶段：高信噪比
+            [5, 15],     # 第1阶段：中高信噪比
+            [0, 10],     # 第2阶段：中等信噪比
+            [-10, 10],   # 第3阶段：低中等信噪比
+            [-20, 20]    # 第4阶段：全范围信噪比（原始范围）
+        ]
 
     def __len__(self):
         return self.num_samples
@@ -51,15 +60,18 @@ class ChannelDataset(torch.utils.data.Dataset):
         h_sample = self.h_data[np.random.choice(self.h_data.shape[0], 1, replace=False)].squeeze(0)
         # 生成随机数据
         b_data = torch.randint(0, 2, (NUM_MAX_BITS,), dtype=torch.float32)
-        # 注释掉原本随机信噪比
-        # snr_dl = torch.randn(1) * (SNR_DL_RANGE[1] - SNR_DL_RANGE[0]) + SNR_DL_RANGE[0]
-        # snr_ul = torch.randn(1) * (SNR_UL_RANGE[1] - SNR_UL_RANGE[0]) + SNR_UL_RANGE[0]
+        
+        # 根据curriculum_phase选择信噪比范围
+        snr_dl_range = self.snr_ranges[self.curriculum_phase]
+        snr_ul_range = [-20, 0]  # 上行链路信噪比范围保持不变
+        
+        # 生成指定范围内的随机信噪比
+        snr_dl = torch.randn(1) * (snr_dl_range[1] - snr_dl_range[0]) + snr_dl_range[0]
+        snr_ul = torch.randn(1) * (snr_ul_range[1] - snr_ul_range[0]) + snr_ul_range[0]
+        
         # 转换为标量
-        # snr_dl = torch.tensor(snr_dl.item(), dtype=torch.float32)
-        # snr_ul = torch.tensor(snr_ul.item(), dtype=torch.float32)
-        # 几乎没有噪声
-        snr_dl = torch.tensor(100.0, dtype=torch.float32)
-        snr_ul = torch.tensor(100.0, dtype=torch.float32)
+        snr_dl = torch.tensor(snr_dl.item(), dtype=torch.float32)
+        snr_ul = torch.tensor(snr_ul.item(), dtype=torch.float32)
 
         return torch.tensor(h_sample, dtype=torch.complex64), b_data, snr_dl, snr_ul
 
@@ -155,7 +167,8 @@ print(H_train.shape)
 
 # 创建数据集和数据加载器
 NUM_TRAINING_SAMPLES = 500000
-dataset = ChannelDataset(H_train, NUM_TRAINING_SAMPLES)
+# 初始化为第0阶段（高信噪比）
+dataset = ChannelDataset(H_train, NUM_TRAINING_SAMPLES, curriculum_phase=0)
 BATCH_SIZE = 16
 
 # 使用DistributedSampler
@@ -180,79 +193,97 @@ criterion = nn.BCEWithLogitsLoss()
 lr_schedulers = [RampCosineLRSchedule(optimizer, num_ramp_steps=20, num_max_steps=NUM_TRAINING_SAMPLES//BATCH_SIZE*NUM_EPOCHS) for optimizer in optimizers]
 
 # 训练循环
-for epoch in range(NUM_EPOCHS):
-    # 设置sampler的epoch
+# Curriculum Learning训练策略参数
+NUM_CURRICULUM_PHASES = 5  # 训练阶段数
+EPOCHS_PER_PHASE = 1  # 每个阶段的epoch数
+
+for phase in range(NUM_CURRICULUM_PHASES):
+    # 更新数据集的curriculum_phase
+    dataset.curriculum_phase = phase
+    
+    # 重新创建数据加载器以使用更新后的数据集
     if 'RANK' in os.environ:
-        sampler.set_epoch(epoch)
+        sampler = DistributedSampler(dataset)
+        dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, sampler=sampler, num_workers=4)
+    else:
+        dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=4)
+    
+    print(f"Starting Curriculum Learning Phase {phase+1}/{NUM_CURRICULUM_PHASES}")
+    print(f"SNR DL Range for this phase: {dataset.snr_ranges[phase]}")
+    
+    for epoch in range(EPOCHS_PER_PHASE):
+        # 设置sampler的epoch
+        if 'RANK' in os.environ:
+            sampler.set_epoch(epoch)
 
-    model.train()
-    total_loss = 0.0
-    total_acc = 0.0
-    num_batches = 0
+        model.train()
+        total_loss = 0.0
+        total_acc = 0.0
+        num_batches = 0
 
-    # 创建进度条 (只在主进程中显示)
-    progress = None
-    train_task = None
-    is_main_process = not 'RANK' in os.environ or rank == 0
+        # 创建进度条 (只在主进程中显示)
+        progress = None
+        train_task = None
+        is_main_process = not 'RANK' in os.environ or rank == 0
 
-    if is_main_process:
-        progress = Progress(
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TaskProgressColumn(),
-            TimeRemainingColumn(),
-        )
-        progress.start()
-        train_task = progress.add_task(f"[green]Epoch {epoch+1}/{NUM_EPOCHS}", total=len(dataloader))
-
-    try:
-        for batch_idx, (h_train, b_data, snr_dl, snr_ul) in enumerate(dataloader):
-            # 将数据移到设备上
-            h_train = h_train.to(device, dtype=torch.complex64)
-            b_data = b_data.to(device, dtype=torch.float32)
-            snr_dl = snr_dl.to(device, dtype=torch.float32)
-            snr_ul = snr_ul.to(device, dtype=torch.float32)
-
-            # 前向传播
-            llr = model(h_train, b_data, snr_dl, snr_ul)
-
-            # 计算损失
-            loss = criterion(llr, b_data[:, :llr.shape[1]])
-
-            # 反向传播和优化
-            # 为所有优化器清零梯度
-            for optimizer in optimizers:
-                optimizer.zero_grad()
-            loss.backward()
-            # 执行所有优化器的步骤
-            for optimizer, lr_scheduler in zip(optimizers, lr_schedulers):
-                optimizer.step()
-                lr_scheduler.step()
-
-            # 计算准确率
-            acc = ((llr >= 0).float() == b_data[:, :llr.shape[1]].float()).sum() / (llr.shape[0] * llr.shape[1])
-
-            total_loss += loss.item()
-            total_acc += acc.item()
-            num_batches += 1
-
-            # 更新进度条
-            if is_main_process:
-                progress.update(train_task, advance=1,
-                              description=f"[green]Epoch {epoch+1}/{NUM_EPOCHS}[/green] - Loss: {loss.item():.4f}, Acc: {acc.item():.4f}")
-
-        # 完成一个epoch后计算平均值
-        avg_loss = total_loss / num_batches
-        avg_acc = total_acc / num_batches
-
-        # 显示epoch结果
         if is_main_process:
-            rich_print(f'[bold green]Epoch [{epoch+1}/{NUM_EPOCHS}] finished.[/bold green] Average Loss: {avg_loss:.4f}, Average Acc: {avg_acc:.4f}')
+            progress = Progress(
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TaskProgressColumn(),
+                TimeRemainingColumn(),
+            )
+            progress.start()
+            train_task = progress.add_task(f"[green]Phase {phase+1}/{NUM_CURRICULUM_PHASES} - Epoch {epoch+1}/{EPOCHS_PER_PHASE}", total=len(dataloader))
 
-    finally:
-        # 确保进度条正确关闭
-        if progress:
-            progress.stop()
+        try:
+            for batch_idx, (h_train, b_data, snr_dl, snr_ul) in enumerate(dataloader):
+                # 将数据移到设备上
+                h_train = h_train.to(device, dtype=torch.complex64)
+                b_data = b_data.to(device, dtype=torch.float32)
+                snr_dl = snr_dl.to(device, dtype=torch.float32)
+                snr_ul = snr_ul.to(device, dtype=torch.float32)
+
+                # 前向传播
+                llr = model(h_train, b_data, snr_dl, snr_ul)
+
+                # 计算损失
+                loss = criterion(llr, b_data[:, :llr.shape[1]])
+
+                # 反向传播和优化
+                # 为所有优化器清零梯度
+                for optimizer in optimizers:
+                    optimizer.zero_grad()
+                loss.backward()
+                # 执行所有优化器的步骤
+                for optimizer, lr_scheduler in zip(optimizers, lr_schedulers):
+                    optimizer.step()
+                    lr_scheduler.step()
+
+                # 计算准确率
+                acc = ((llr >= 0).float() == b_data[:, :llr.shape[1]].float()).sum() / (llr.shape[0] * llr.shape[1])
+
+                total_loss += loss.item()
+                total_acc += acc.item()
+                num_batches += 1
+
+                # 更新进度条
+                if is_main_process:
+                    progress.update(train_task, advance=1,
+                                  description=f"[green]Phase {phase+1}/{NUM_CURRICULUM_PHASES} - Epoch {epoch+1}/{EPOCHS_PER_PHASE}[/green] - Loss: {loss.item():.4f}, Acc: {acc.item():.4f}")
+
+            # 完成一个epoch后计算平均值
+            avg_loss = total_loss / num_batches
+            avg_acc = total_acc / num_batches
+
+            # 显示epoch结果
+            if is_main_process:
+                rich_print(f'[bold green]Phase [{phase+1}/{NUM_CURRICULUM_PHASES}] - Epoch [{epoch+1}/{EPOCHS_PER_PHASE}] finished.[/bold green] Average Loss: {avg_loss:.4f}, Average Acc: {avg_acc:.4f}')
+
+        finally:
+            # 确保进度条正确关闭
+            if progress:
+                progress.stop()
 
 # 保存模型 (只在主进程中保存)
 if not 'RANK' in os.environ or rank == 0:
