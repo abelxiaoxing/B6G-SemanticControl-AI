@@ -177,12 +177,13 @@ class Encoder(torch.nn.Module):
         self.linear = nn.Linear(num_rx_ant*num_tx_ant*num_data_subcarriers, num_re)
         
         # SVD特征提取层
-        self.svd_linear = nn.Linear(324, num_re)  # 修正输入维度为324
+        self.svd_linear = nn.Linear(292, num_re)
+
+        # 特征融合提取
+        self.fusion_mlp = nn.Linear(193, num_re)
 
 
     def forward(self, h, snr):
-        # 根据h和snr切换方案
-        # 方案1
         # [bs, 4, 32, 1, 144]
         h_matrix = h.squeeze()  # [bs, 4, 32, 144]
         
@@ -191,59 +192,34 @@ class Encoder(torch.nn.Module):
         batch_size = h_matrix.shape[0]
         svd_features = []
         
-        # 选择部分子载波进行SVD以减少计算量
-        # 例如，每10个子载波取一个样本
-        step = max(1, h_matrix.shape[3] // 10)
-        selected_indices = list(range(0, h_matrix.shape[3], step))[:10]  # 最多选择10个子载波
+        h_batched = h_matrix.permute(0, 3, 1, 2)  # [bs, 144, 4, 32]
+        # SVD分解
+        U, S, Vh = torch.linalg.svd(h_batched, full_matrices=False)
+        # 提取主奇异向量和奇异值作为特征
+        # 取前4个主奇异向量和奇异值
+        k = 4
+        U_main = U[:, :, :k]    # [bs, 144, 4, 4]
+        Vh_main = Vh[:, :k, :]  # [bs, 144, 4, 32]
         
-        for i in selected_indices:  # 对选定的子载波进行SVD
-            # 取一个子载波的信道矩阵
-            h_sub = h_matrix[:, :, :, i]  # [bs, 4, 32]
-            
-            # SVD分解
-            try:
-                # 对每个批次分别进行SVD
-                U_batch, S_batch, Vh_batch = [], [], []
-                for j in range(batch_size):
-                    U, S, Vh = torch.linalg.svd(h_sub[j])  # U: [4, 4], S: [4], Vh: [4, 32]
-                    U_batch.append(U)
-                    S_batch.append(S)
-                    Vh_batch.append(Vh)
-                
-                U_batch = torch.stack(U_batch, dim=0)  # [bs, 4, 4]
-                S_batch = torch.stack(S_batch, dim=0)  # [bs, 4]
-                Vh_batch = torch.stack(Vh_batch, dim=0) # [bs, 4, 32]
-                
-                # 提取主奇异向量和奇异值作为特征
-                # 取前4个主奇异向量和奇异值
-                U_main = U_batch[:, :, :4]    # [bs, 4, 4]
-                Vh_main = Vh_batch[:, :4, :]  # [bs, 4, 32]
-                
-                # 展平特征
-                U_flat = U_main.flatten(1)    # [bs, 16]
-                S_flat = S_batch              # [bs, 4]
-                Vh_flat = Vh_main.flatten(1)  # [bs, 128]
-                
-                # 合并实部和虚部
-                U_real = torch.real(U_flat)
-                U_imag = torch.imag(U_flat)
-                S_real = torch.real(S_flat)
-                S_imag = torch.imag(S_flat)
-                Vh_real = torch.real(Vh_flat)
-                Vh_imag = torch.imag(Vh_flat)
-                
-                # 组合所有特征
-                svd_feature = torch.cat([U_real, U_imag, S_real, S_imag, Vh_real, Vh_imag], dim=1)  # [bs, 324]
-                svd_features.append(svd_feature)
-            except Exception as e:
-                # 如果SVD失败，使用零特征
-                svd_features.append(torch.zeros(batch_size, 324, device=h_matrix.device))
+        # 展平特征
+        U_flat = U_main.flatten(2)    # [bs, 144, 16]
+        S_flat = S                    # [bs, 144, 4]
+        Vh_flat = Vh_main.flatten(2)  # [bs, 144, 128]
+        
+        # 合并实部和虚部
+        U_real = torch.real(U_flat).mean(1)
+        U_imag = torch.imag(U_flat).mean(1)
+        S_real = torch.real(S_flat).mean(1)
+        Vh_real = torch.real(Vh_flat).mean(1)
+        Vh_imag = torch.imag(Vh_flat).mean(1)
+        
+        # 组合所有特征
+        svd_feature = torch.cat([U_real, U_imag, S_real, Vh_real, Vh_imag], dim=1)  # [bs, 16+16+4+128+128]
+        svd_features.append(svd_feature)
+
         
         # 平均所有子载波的特征
-        if len(svd_features) > 0:
-            svd_features = torch.stack(svd_features, dim=0).mean(dim=0)  # [bs, 324]
-        else:
-            svd_features = torch.zeros(batch_size, 324, device=h_matrix.device)
+        svd_features = torch.stack(svd_features, dim=0).mean(dim=0)  # [bs, 292]
         
         # 通过线性层映射到目标维度
         svd_out = self.svd_linear(svd_features)  # [bs, 96]
@@ -263,13 +239,13 @@ class Encoder(torch.nn.Module):
         # [bs, 4, 32, 144]
         h = h.flatten(1)
         # [bs, 4*32*144] = [bs, 18432]
-        h = self.linear(h)
+        cnn_out = self.linear(h)
         # [bs, 96]
         
-        # 融合SVD特征和原有特征
-        h = h + svd_out
-        
-        return h
+        # 融合SVD特征、原有特征和snr
+        fused = torch.cat([cnn_out, svd_out, snr.unsqueeze(-1)], dim=1)  # [bs, 96+96+1=193]
+        out = self.fusion_mlp(fused)
+        return out
 
 class Transmitter(torch.nn.Module):
     def __init__(self, num_tx_ant=32, num_data_subcarriers=144, num_data_symbols=1):
