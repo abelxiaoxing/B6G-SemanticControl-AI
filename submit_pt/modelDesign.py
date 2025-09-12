@@ -166,86 +166,34 @@ class Encoder(torch.nn.Module):
         super(Encoder, self).__init__()
         self.hidden_channels = 16
         # forward
-        self.conv_in = BasicConv(8, self.hidden_channels, kernel_size = 1, stride= 1)  # 输入通道数应为8（实部和虚部分别占4个通道，连接后为8）
+        self.conv_in = BasicConv(4, self.hidden_channels, kernel_size = 1, stride= 1)
         self.conv_body = nn.Sequential(
             CRBlock(self.hidden_channels),
             CRBlock(self.hidden_channels)
         )
         self.conv_out = nn.Conv2d(self.hidden_channels, num_rx_ant, kernel_size=3, padding=1)
-        # 修正线性层的输入维度
-        # 卷积输出的形状为[bs, 4, 32, 144]，展平后为[bs, 4*32*144] = [bs, 18432]
-        self.linear = nn.Linear(num_rx_ant*num_tx_ant*num_data_subcarriers, num_re)
-        
-        # SVD特征提取层
-        self.svd_linear = nn.Linear(292, num_re)
-
-        # 特征融合提取
-        self.fusion_mlp = nn.Linear(193, num_re)
+        self.linear = nn.Linear(num_tx_ant*num_data_subcarriers*num_rx_ant*2, num_re)
 
 
     def forward(self, h, snr):
+        # 根据h和snr切换方案
+        # 方案1
         # [bs, 4, 32, 1, 144]
-        h_matrix = h.squeeze()  # [bs, 4, 32, 144]
-        
-        # SVD分解提取特征
-        # h_matrix shape: [bs, 4, 32, 144]
-        batch_size = h_matrix.shape[0]
-        svd_features = []
-        
-        h_batched = h_matrix.permute(0, 3, 1, 2)  # [bs, 144, 4, 32]
-        # SVD分解
-        U, S, Vh = torch.linalg.svd(h_batched, full_matrices=False)
-        # 提取主奇异向量和奇异值作为特征
-        # 取前4个主奇异向量和奇异值
-        k = 4
-        U_main = U[:, :, :k]    # [bs, 144, 4, 4]
-        Vh_main = Vh[:, :k, :]  # [bs, 144, 4, 32]
-        
-        # 展平特征
-        U_flat = U_main.flatten(2)    # [bs, 144, 16]
-        S_flat = S                    # [bs, 144, 4]
-        Vh_flat = Vh_main.flatten(2)  # [bs, 144, 128]
-        
-        # 合并实部和虚部
-        U_real = torch.real(U_flat).mean(1)
-        U_imag = torch.imag(U_flat).mean(1)
-        S_real = torch.real(S_flat).mean(1)
-        Vh_real = torch.real(Vh_flat).mean(1)
-        Vh_imag = torch.imag(Vh_flat).mean(1)
-        
-        # 组合所有特征
-        svd_feature = torch.cat([U_real, U_imag, S_real, Vh_real, Vh_imag], dim=1)  # [bs, 16+16+4+128+128]
-        svd_features.append(svd_feature)
-
-        
-        # 平均所有子载波的特征
-        svd_features = torch.stack(svd_features, dim=0).mean(dim=0)  # [bs, 292]
-        
-        # 通过线性层映射到目标维度
-        svd_out = self.svd_linear(svd_features)  # [bs, 96]
-        
-        # 原有特征提取路径
-        h_real = torch.real(h_matrix)
-        h_imag = torch.imag(h_matrix)
-        # 在连接实部和虚部之前，需要确保维度正确
-        # h_real和h_imag的形状为[bs, 4, 32, 144]
-        h_combined = torch.cat([h_real, h_imag], dim=1)  # 在通道维度连接，得到[bs, 8, 32, 144]
-        # [bs, 8, 32, 144]
-        h = self.conv_in(h_combined)
-        # [bs, hidden_channels, 32, 144]
+        h_real = torch.real(h).squeeze()
+        h_imag = torch.imag(h).squeeze()
+        h = torch.cat([h_real, h_imag], dim=-1)
+        # [bs, 4, 32, 288]
+        h = self.conv_in(h)
+        # [bs, hidden_channels, 32, 288]
         h = self.conv_body(h)
-        # [bs, hidden_channels, 32, 144]
+        # [bs, hidden_channels, 32, 288]
         h = self.conv_out(h)
-        # [bs, 4, 32, 144]
+        # [bs, 4, 32, 288]
         h = h.flatten(1)
-        # [bs, 4*32*144] = [bs, 18432]
-        cnn_out = self.linear(h)
+        # [bs, 4*32*288]
+        h = self.linear(h)
         # [bs, 96]
-        
-        # 融合SVD特征、原有特征和snr
-        fused = torch.cat([cnn_out, svd_out, snr.unsqueeze(-1)], dim=1)  # [bs, 96+96+1=193]
-        out = self.fusion_mlp(fused)
-        return out
+        return h
 
 class Transmitter(torch.nn.Module):
     def __init__(self, num_tx_ant=32, num_data_subcarriers=144, num_data_symbols=1):
