@@ -166,7 +166,7 @@ else:
     dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=16)
 
 # 训练参数
-NUM_EPOCHS = 1
+NUM_EPOCHS = 5
 
 # 模型、优化器和损失函数
 model = link_train().to(device)
@@ -174,7 +174,7 @@ if 'RANK' in os.environ:
     model = DDP(model, device_ids=[int(os.environ["LOCAL_RANK"])], output_device=int(os.environ["LOCAL_RANK"]), find_unused_parameters=True)
 
 # 使用AdaMuon优化器
-optimizers = configure_optimizers(model.named_parameters(), weight_decay=0.1, learning_rate=6e-3)
+optimizers = configure_optimizers(model.named_parameters(), weight_decay=0.1, learning_rate=2e-3)
 criterion = nn.BCEWithLogitsLoss()
 # 为每个优化器创建学习率调度器
 lr_schedulers = [RampCosineLRSchedule(optimizer, num_ramp_steps=20, num_max_steps=NUM_TRAINING_SAMPLES//BATCH_SIZE*NUM_EPOCHS) for optimizer in optimizers]
