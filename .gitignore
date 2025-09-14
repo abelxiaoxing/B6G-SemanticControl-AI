@@ -1,4 +1,4 @@
 *pycache*/
 data/
-*.pth
+submit_pt/modelSubmit/
 .venv/
