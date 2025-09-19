@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import numpy as np
 
 
 class LowerBound(torch.autograd.Function):
@@ -201,11 +202,52 @@ class Transmitter(torch.nn.Module):
         self._num_tx_ant = num_tx_ant
         self._num_data_subcarriers = num_data_subcarriers
         self._num_data_symbols = num_data_symbols
-        feedback_dim=96
-        ctrl_bits=5
-        num_bits=num_tx_ant*num_data_subcarriers*num_data_symbols
-        # 控制位生成网络
-        self._ctrl_head = nn.Linear(2*(num_bits+feedback_dim), ctrl_bits)
+        feedback_dim = 96
+        ctrl_bits = 5
+        num_bits = num_tx_ant * num_data_subcarriers * num_data_symbols
+        
+        # 信道状态信息处理网络
+        self.channel_processor = nn.Sequential(
+            nn.Linear(feedback_dim * 2, 128),  # 实部和虚部
+            nn.ReLU(),
+            nn.Linear(128, 128),
+            nn.ReLU(),
+            nn.Linear(128, 64)
+        )
+        
+        # MIMO预编码模块 - 基于信道信息生成预编码矩阵
+        self.precoding_net = nn.Sequential(
+            nn.Linear(64, 128),
+            nn.ReLU(),
+            nn.Linear(128, 256),
+            nn.ReLU(),
+            nn.Linear(256, num_tx_ant * num_tx_ant * 2)  # 实部和虚部
+        )
+        
+        # 自适应调制编码模块
+        self.modulation_head = nn.Sequential(
+            nn.Linear(64, 64),
+            nn.ReLU(),
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Linear(32, 4)  # BPSK, QPSK, 16QAM, 64QAM
+        )
+        
+        # 数据速率控制模块
+        self.rate_control = nn.Sequential(
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Linear(32, 16),
+            nn.ReLU(),
+            nn.Linear(16, 1),
+            nn.Sigmoid()
+        )
+        
+        # 控制位生成网络 - 改进的实现
+        # 输入维度: num_bits + 2*feedback_dim
+        self._ctrl_head = nn.Linear(num_bits + 2*feedback_dim, 64)
+        self._ctrl_head2 = nn.Linear(64, ctrl_bits)
+        
         # 主网络处理输入
         self.conv_embedding_bit = nn.Sequential(
             nn.Conv1d(1, 32, kernel_size=5, padding=2),
@@ -222,39 +264,121 @@ class Transmitter(torch.nn.Module):
         self.pool = AttentionPooling(d_model=feedback_dim)
 
         self.fc_gate = nn.Linear(feedback_dim*2,  feedback_dim)
+        
+        # 符号映射网络
+        self.symbol_mapper = nn.Sequential(
+            nn.Linear(feedback_dim, 128),
+            nn.ReLU(),
+            nn.Linear(128, 64),
+            nn.ReLU(),
+            nn.Linear(64, 2)  # 实部和虚部
+        )
 
+
+    def _generate_precoding_matrix(self, precoding_weights):
+        """生成满足功率约束的预编码矩阵"""
+        # 分离实部和虚部
+        precoding_real = precoding_weights[:, :self._num_tx_ant*self._num_tx_ant]
+        precoding_imag = precoding_weights[:, self._num_tx_ant*self._num_tx_ant:]
+        
+        # 重塑为矩阵
+        precoding_matrix_real = precoding_real.view(-1, self._num_tx_ant, self._num_tx_ant)
+        precoding_matrix_imag = precoding_imag.view(-1, self._num_tx_ant, self._num_tx_ant)
+        precoding_matrix = torch.complex(precoding_matrix_real, precoding_matrix_imag)
+        
+        # 使用SVD确保功率约束
+        try:
+            U, S, Vh = torch.linalg.svd(precoding_matrix, full_matrices=False)
+            # 限制奇异值以满足功率约束
+            S_normalized = S / (torch.norm(S, dim=-1, keepdim=True) + 1e-8)
+            precoding_matrix_normalized = U @ torch.diag_embed(S_normalized) @ Vh
+        except:
+            # 如果SVD失败，则使用简单的归一化
+            precoding_matrix_normalized = precoding_matrix / (torch.norm(precoding_matrix, dim=(-2, -1), keepdim=True) + 1e-8)
+        
+        return precoding_matrix_normalized
 
     def forward(self, bits, feedback_info, snr):
-        # bits的维度都为[bs, 144*32*1]
-        # feedback_info的维度为[bs, 96]
-        ctrl_input = torch.cat([bits, feedback_info], dim=-1)
+        batch_size = bits.shape[0]
+        original_bits = bits  # 保存原始bits用于控制位生成
+        
+        # 处理信道状态信息
+        feedback_real = torch.real(feedback_info)
+        feedback_imag = torch.imag(feedback_info)
+        feedback_features = torch.cat([feedback_real, feedback_imag], dim=-1)
+        channel_features = self.channel_processor(feedback_features)  # [batch_size, 64]
+        
+        # MIMO预编码矩阵生成
+        precoding_weights = self.precoding_net(channel_features)  # [batch_size, 2*num_tx_ant*num_tx_ant]
+        precoding_matrix = self._generate_precoding_matrix(precoding_weights)  # [batch_size, num_tx_ant, num_tx_ant]
+        
+        # 自适应调制编码选择
+        modulation_logits = self.modulation_head(channel_features)  # [batch_size, 4]
+        modulation_probs = F.softmax(modulation_logits, dim=-1)
+        
+        # 数据速率控制
+        rate_factor = self.rate_control(channel_features)  # [batch_size, 1]
+        
+        # 原有的比特处理网络
         bits = bits.unsqueeze(1) # [bs, 1, 4608]
         bits = self.conv_embedding_bit(bits)  # [bs, 96, 4608]
         bits = bits.transpose(1, 2) # [bs, 4608, 96]
         bits = self.transformer(bits) # [bs, 4608, 96]
 
-        # 信道
-        feedback_info = torch.stack([torch.real(feedback_info), torch.imag(feedback_info)], dim=-1) # [bs, 96, 2]
-        feedback_info = self.fc_embedding_channel(feedback_info)  # [bs, 96, 4608]
-        feedback_info = feedback_info.transpose(1, 2)  # [bs, 4608, 96]
+        # 信道信息处理
+        feedback_info_stacked = torch.stack([torch.real(feedback_info), torch.imag(feedback_info)], dim=-1) # [bs, 96, 2]
+        feedback_info_embedded = self.fc_embedding_channel(feedback_info_stacked)  # [bs, 96, 4608]
+        feedback_info_embedded = feedback_info_embedded.transpose(1, 2)  # [bs, 4608, 96]
 
         # 比特-信道的特征融合
-        combined = torch.cat([bits, feedback_info], dim=-1)  # [bs, 4608, 192]
+        combined = torch.cat([bits, feedback_info_embedded], dim=-1)  # [bs, 4608, 192]
         gate = torch.sigmoid(self.fc_gate(combined))  # [bs, 4608, 96]
-        fused_features = gate * bits + (1 - gate) * feedback_info  # [bs, 4608, 96]
+        fused_features = gate * bits + (1 - gate) * feedback_info_embedded  # [bs, 4608, 96]
 
-        x_out = self.pool(fused_features)
-        # [bs, 144*32*1]
-        x_out = x_out.view(bits.shape[0], self._num_tx_ant, self._num_data_symbols, self._num_data_subcarriers)
+        # 符号映射
+        symbol_features = self.symbol_mapper(fused_features)  # [bs, 4608, 2]
+        symbols_real = symbol_features[:, :, 0]  # [bs, 4608]
+        symbols_imag = symbol_features[:, :, 1]  # [bs, 4608]
+        symbols = torch.complex(symbols_real, symbols_imag)  # [bs, 4608]
+        
+        # 重塑为天线维度 [batch_size, num_tx_ant, num_data_symbols, num_data_subcarriers]
+        x_out = symbols.view(batch_size, self._num_tx_ant, self._num_data_symbols, self._num_data_subcarriers)
+        
+        # 应用MIMO预编码 (需要调整维度顺序)
+        # x_out: [batch_size, num_tx_ant, num_data_symbols, num_data_subcarriers]
+        # precoding_matrix: [batch_size, num_tx_ant, num_tx_ant]
+        # 使用矩阵乘法应用预编码
+        # 将x_out的前两个维度合并，然后应用预编码，最后再分离
+        x_out_reshaped = x_out.view(batch_size, self._num_tx_ant, -1)  # [bs, num_tx_ant, num_data_symbols*num_data_subcarriers]
+        x_out_precoded = torch.bmm(precoding_matrix, x_out_reshaped)  # [bs, num_tx_ant, num_data_symbols*num_data_subcarriers]
+        x_out = x_out_precoded.view(batch_size, self._num_tx_ant, self._num_data_symbols, self._num_data_subcarriers)  # [bs, num_tx_ant, num_data_symbols, num_data_subcarriers]
+        
+        # 应用自适应调制因子
+        # 根据调制方案调整信号幅度
+        modulation_factor = torch.sum(modulation_probs * torch.tensor([1.0, np.sqrt(2), 2.0, 3.0], device=modulation_probs.device), dim=-1, keepdim=True)
+        x_out = x_out * modulation_factor.unsqueeze(-1).unsqueeze(-1)
+        
+        # 应用数据速率控制
+        x_out = x_out * rate_factor.unsqueeze(-1).unsqueeze(-1)
+        
+        # 功率归一化 - 与train.py中保持一致
+        energy = torch.mean(torch.sum(torch.abs(x_out) ** 2, dim=1, keepdim=True), dim=(1, 2, 3), keepdim=True)
+        x_out = x_out / torch.sqrt(energy + 1e-8)
 
-        # 生成控制位
-        ctrl_input_real = torch.real(ctrl_input)
-        ctrl_input_imag = torch.imag(ctrl_input)
-        ctrl_input = torch.cat([ctrl_input_real, ctrl_input_imag], dim=-1)
-        ctrl_logits = self._ctrl_head(ctrl_input)
+        # 生成控制位 - 改进的实现
+        ctrl_input_real = torch.real(feedback_info)  # [batch_size, feedback_dim]
+        ctrl_input_imag = torch.imag(feedback_info)  # [batch_size, feedback_dim]
+        # 将原始bits和feedback_info在特征维度上连接
+        ctrl_input_combined = torch.cat([original_bits, ctrl_input_real, ctrl_input_imag], dim=1)
+        ctrl_hidden = F.relu(self._ctrl_head(ctrl_input_combined))
+        ctrl_logits = self._ctrl_head2(ctrl_hidden)
         ctrl_bits = torch.sigmoid(ctrl_logits)
         # 将连续值转换为二进制值(0或1)
         ctrl_bits = (ctrl_bits > 0.5).float()
+        
+        # 确保x_out是complex64类型
+        x_out = x_out.to(torch.complex64)
+        
         return x_out, ctrl_bits
 
 
