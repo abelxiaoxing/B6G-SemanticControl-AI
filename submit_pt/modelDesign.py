@@ -127,6 +127,124 @@ class AttentionPooling(nn.Module):
 
         return x
 
+
+class CrossAttentionFusion(nn.Module):
+    def __init__(self, d_model=96, num_heads=4, dropout=0.1, chunk_size=64):
+        super().__init__()
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.head_dim = d_model // num_heads
+        self.chunk_size = chunk_size
+
+        # 降维投影以减少内存使用
+        self.query_proj = nn.Linear(d_model, d_model // 2)
+        self.key_proj = nn.Linear(d_model, d_model // 2)
+        self.value_proj = nn.Linear(d_model, d_model // 2)
+        self.output_proj = nn.Linear(d_model // 2, d_model)
+
+        # 前馈网络 - 简化版本
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * 2),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * 2, d_model)
+        )
+
+        # 层归一化
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.dropout = nn.Dropout(dropout)
+
+        # 信道信息投影 - 移除不需要的投影
+
+        # 位置编码 - 小块生成
+        self.pos_encoding = nn.Parameter(torch.randn(1, chunk_size, d_model) * 0.1)
+
+    def _scaled_dot_product_attention(self, q, k, v):
+        """手动计算缩放点积注意力，避免内存爆炸"""
+        # q: [bs, chunk_size, d_model//2]
+        # k: [bs, seq_len, d_model//2]
+        # v: [bs, seq_len, d_model//2]
+
+        # 计算注意力分数
+        attn_scores = torch.matmul(q, k.transpose(-2, -1)) / (self.head_dim ** 0.5)
+
+        # 使用softmax计算注意力权重
+        attn_weights = F.softmax(attn_scores, dim=-1)
+
+        # 应用注意力权重到value
+        output = torch.matmul(attn_weights, v)
+
+        return output
+
+    def _chunked_attention(self, bits, channel_expanded):
+        """分段计算注意力以减少内存使用"""
+        batch_size, seq_len, d_model = bits.shape
+        num_chunks = (seq_len + self.chunk_size - 1) // self.chunk_size
+
+        outputs = []
+        for i in range(num_chunks):
+            start_idx = i * self.chunk_size
+            end_idx = min((i + 1) * self.chunk_size, seq_len)
+
+            # 提取当前chunk
+            chunk_bits = bits[:, start_idx:end_idx, :]  # [bs, chunk_size, d_model]
+            chunk_pos_encoding = self.pos_encoding[:, :end_idx-start_idx, :]  # [1, chunk_size, d_model]
+
+            # 添加位置编码
+            chunk_bits = chunk_bits + chunk_pos_encoding
+
+            # 降维投影
+            q = self.query_proj(self.norm1(chunk_bits))  # [bs, chunk_size, d_model//2]
+            k = self.key_proj(channel_expanded)  # [bs, seq_len, d_model//2]
+            v = self.value_proj(channel_expanded)  # [bs, seq_len, d_model//2]
+
+            # 手动计算注意力
+            attn_output = self._scaled_dot_product_attention(q, k, v)
+
+            # 输出投影
+            attn_output = self.output_proj(attn_output)
+
+            outputs.append(attn_output)
+
+        # 合并所有chunk
+        return torch.cat(outputs, dim=1)  # [bs, seq_len, d_model]
+
+    def forward(self, bits, channel_info):
+        """
+        Args:
+            bits: [batch_size, seq_len, d_model] - 比特特征
+            channel_info: [batch_size, d_model] - 信道信息
+        Returns:
+            fused_features: [batch_size, seq_len, d_model] - 融合特征
+        """
+        batch_size, seq_len, _ = bits.shape
+
+        # 扩展信道信息到序列长度维度
+        channel_expanded = channel_info.unsqueeze(1).expand(-1, seq_len, -1)  # [bs, seq_len, d_model]
+
+        # 使用分段注意力计算
+        attn_output = self._chunked_attention(bits, channel_expanded)
+
+        # 残差连接
+        bits = bits + self.dropout(attn_output)
+
+        # 前馈网络 - 分段处理
+        ffn_outputs = []
+        for i in range((seq_len + self.chunk_size - 1) // self.chunk_size):
+            start_idx = i * self.chunk_size
+            end_idx = min((i + 1) * self.chunk_size, seq_len)
+
+            chunk_bits = bits[:, start_idx:end_idx, :]
+            ffn_output = self.ffn(self.norm2(chunk_bits))
+            ffn_outputs.append(ffn_output)
+
+        # 合并FFN输出
+        ffn_output = torch.cat(ffn_outputs, dim=1)
+        bits = bits + self.dropout(ffn_output)
+
+        return bits
+
 class CRBlock(nn.Module):
     def __init__(self, in_channels):
         super(CRBlock, self).__init__()
@@ -208,25 +326,23 @@ class Transmitter(torch.nn.Module):
         
         # 信道状态信息处理网络
         self.channel_processor = nn.Sequential(
-            nn.Linear(feedback_dim * 2, 128),  # 实部和虚部
+            nn.Linear(feedback_dim * 2, 384),  # 实部和虚部
             nn.ReLU(),
-            nn.Linear(128, 128),
-            nn.ReLU(),
-            nn.Linear(128, 64)
+            nn.Linear(384, 384)
         )
         
         # MIMO预编码模块 - 基于信道信息生成预编码矩阵
         self.precoding_net = nn.Sequential(
-            nn.Linear(64, 128),
+            nn.Linear(384, 768),
             nn.ReLU(),
-            nn.Linear(128, 256),
+            nn.Linear(768, 1536),
             nn.ReLU(),
-            nn.Linear(256, num_tx_ant * num_tx_ant * 2)  # 实部和虚部
+            nn.Linear(1536, num_tx_ant * num_tx_ant * 2)  # 实部和虚部
         )
         
         # 自适应调制编码模块
         self.modulation_head = nn.Sequential(
-            nn.Linear(64, 64),
+            nn.Linear(384, 64),
             nn.ReLU(),
             nn.Linear(64, 32),
             nn.ReLU(),
@@ -235,7 +351,7 @@ class Transmitter(torch.nn.Module):
         
         # 数据速率控制模块
         self.rate_control = nn.Sequential(
-            nn.Linear(64, 32),
+            nn.Linear(384, 32),
             nn.ReLU(),
             nn.Linear(32, 16),
             nn.ReLU(),
@@ -258,12 +374,13 @@ class Transmitter(torch.nn.Module):
             nn.PReLU(num_parameters=feedback_dim),
         )
 
-        self.fc_embedding_channel = nn.Linear(2, 4608)  # 将信道信息映射到与比特序列相同的长度
+        # fc_embedding_channel 已被移除，使用更高效的平均池化
 
         self.transformer = BitTransformer(s_qlen = 4608, d_model=feedback_dim, num_heads=8, num_layers=2, dropout=0.1)
         self.pool = AttentionPooling(d_model=feedback_dim)
 
-        self.fc_gate = nn.Linear(feedback_dim*2,  feedback_dim)
+        # 使用交叉注意力融合替代原有的简单融合 - 优化内存版本
+        self.cross_fusion = CrossAttentionFusion(d_model=feedback_dim, num_heads=4, dropout=0.1, chunk_size=64)
         
         # 符号映射网络
         self.symbol_mapper = nn.Sequential(
@@ -287,14 +404,10 @@ class Transmitter(torch.nn.Module):
         precoding_matrix = torch.complex(precoding_matrix_real, precoding_matrix_imag)
         
         # 使用SVD确保功率约束
-        try:
-            U, S, Vh = torch.linalg.svd(precoding_matrix, full_matrices=False)
-            # 限制奇异值以满足功率约束
-            S_normalized = S / (torch.norm(S, dim=-1, keepdim=True) + 1e-8)
-            precoding_matrix_normalized = U @ torch.diag_embed(S_normalized) @ Vh
-        except:
-            # 如果SVD失败，则使用简单的归一化
-            precoding_matrix_normalized = precoding_matrix / (torch.norm(precoding_matrix, dim=(-2, -1), keepdim=True) + 1e-8)
+        U, S, Vh = torch.linalg.svd(precoding_matrix, full_matrices=False)
+        # 限制奇异值以满足功率约束
+        S_normalized = S.to(torch.complex64) / (torch.norm(S, dim=-1, keepdim=True) + 1e-8)
+        precoding_matrix_normalized = U @ torch.diag_embed(S_normalized) @ Vh
         
         return precoding_matrix_normalized
 
@@ -306,7 +419,7 @@ class Transmitter(torch.nn.Module):
         feedback_real = torch.real(feedback_info)
         feedback_imag = torch.imag(feedback_info)
         feedback_features = torch.cat([feedback_real, feedback_imag], dim=-1)
-        channel_features = self.channel_processor(feedback_features)  # [batch_size, 64]
+        channel_features = self.channel_processor(feedback_features)  # [batch_size, 384]
         
         # MIMO预编码矩阵生成
         precoding_weights = self.precoding_net(channel_features)  # [batch_size, 2*num_tx_ant*num_tx_ant]
@@ -319,21 +432,19 @@ class Transmitter(torch.nn.Module):
         # 数据速率控制
         rate_factor = self.rate_control(channel_features)  # [batch_size, 1]
         
-        # 原有的比特处理网络
+        # 比特处理网络
         bits = bits.unsqueeze(1) # [bs, 1, 4608]
         bits = self.conv_embedding_bit(bits)  # [bs, 96, 4608]
         bits = bits.transpose(1, 2) # [bs, 4608, 96]
         bits = self.transformer(bits) # [bs, 4608, 96]
 
-        # 信道信息处理
+        # 信道信息处理 - 保持原始维度，不需要transpose
         feedback_info_stacked = torch.stack([torch.real(feedback_info), torch.imag(feedback_info)], dim=-1) # [bs, 96, 2]
-        feedback_info_embedded = self.fc_embedding_channel(feedback_info_stacked)  # [bs, 96, 4608]
-        feedback_info_embedded = feedback_info_embedded.transpose(1, 2)  # [bs, 4608, 96]
+        # 使用自适应平均池化代替fc_embedding_channel
+        feedback_info_embedded = torch.mean(feedback_info_stacked, dim=-1)  # [bs, 96]
 
-        # 比特-信道的特征融合
-        combined = torch.cat([bits, feedback_info_embedded], dim=-1)  # [bs, 4608, 192]
-        gate = torch.sigmoid(self.fc_gate(combined))  # [bs, 4608, 96]
-        fused_features = gate * bits + (1 - gate) * feedback_info_embedded  # [bs, 4608, 96]
+        # 使用交叉注意力融合替代原有的简单拼接
+        fused_features = self.cross_fusion(bits, feedback_info_embedded)  # [bs, 4608, 96]
 
         # 符号映射
         symbol_features = self.symbol_mapper(fused_features)  # [bs, 4608, 2]
