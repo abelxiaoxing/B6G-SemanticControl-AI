@@ -374,12 +374,10 @@ class Transmitter(torch.nn.Module):
             nn.PReLU(num_parameters=feedback_dim),
         )
 
-        # fc_embedding_channel 已被移除，使用更高效的平均池化
-
         self.transformer = BitTransformer(s_qlen = 4608, d_model=feedback_dim, num_heads=8, num_layers=2, dropout=0.1)
         self.pool = AttentionPooling(d_model=feedback_dim)
 
-        # 使用交叉注意力融合替代原有的简单融合 - 优化内存版本
+        # 使用交叉注意力融合
         self.cross_fusion = CrossAttentionFusion(d_model=feedback_dim, num_heads=4, dropout=0.1, chunk_size=64)
         
         # 符号映射网络
@@ -500,47 +498,120 @@ class Receiver(torch.nn.Module):
                  num_rx_ant=4,
                  num_tx_ant=32,
                  num_bits_to_decode=144*1*32,
+                 ctrl_bits=5,
                  **kwargs):
         super().__init__()
-        self.hidden_channels = 16
-
-        self.conv_in = BasicConv(num_rx_ant*4, self.hidden_channels, kernel_size=3, stride=1)
-
-        # 加几层卷积来提取特征
-        self.body = nn.Sequential(
-            BasicConv(self.hidden_channels, self.hidden_channels, kernel_size=3, stride=1),
-            BasicConv(self.hidden_channels, self.hidden_channels, kernel_size=3, stride=1)
+        self.hidden_channels = 32
+        self.ctrl_bits = ctrl_bits
+        self.num_rx_ant = num_rx_ant
+        self.num_tx_ant = num_tx_ant
+        self.num_data_subcarriers = num_data_subcarriers
+        
+        # 控制信息处理网络 - 根据控制比特选择不同的处理路径
+        self.ctrl_processor = nn.Sequential(
+            nn.Linear(ctrl_bits, 32),
+            nn.ReLU(),
+            nn.Linear(32, 64),
+            nn.ReLU()
         )
+        
+        # 信道处理网络
+        self.channel_processor = nn.Sequential(
+            BasicConv(num_rx_ant*2, 16, kernel_size=3, stride=1),
+            BasicConv(16, 32, kernel_size=3, stride=1),
+            nn.AdaptiveAvgPool2d((1, num_data_subcarriers))
+        )
+        
+        # 均衡器网络 - 用于模拟信道均衡
+        self.equalizer = nn.Sequential(
+            BasicConv(num_rx_ant*2, 32, kernel_size=1, stride=1),
+            BasicConv(32, num_rx_ant*2, kernel_size=1, stride=1)
+        )
+        
+        # 特征提取主干网络
+        self.feature_extractor = nn.Sequential(
+            BasicConv(num_rx_ant*4 + 32 + 64, self.hidden_channels, kernel_size=3, stride=1),
+            CRBlock(self.hidden_channels),
+            CRBlock(self.hidden_channels),
+            CRBlock(self.hidden_channels)
+        )
+        
+        # 注意力机制
+        self.attention = nn.Sequential(
+            nn.Conv2d(self.hidden_channels, self.hidden_channels // 4, kernel_size=1),
+            nn.ReLU(),
+            nn.Conv2d(self.hidden_channels // 4, self.hidden_channels, kernel_size=1),
+            nn.Sigmoid()
+        )
+        
+        # 输出层
         self.conv_out = BasicConv(self.hidden_channels, 1, kernel_size=1, stride=1)
+
+    def _channel_equalization(self, y, h):
+        """简单的信道均衡处理"""
+        # y: [bs, 4, 144]
+        # h: [bs, 4, 32, 144]
+        
+        # 将h reshape为[bs, 8, 32, 144]
+        h_real = torch.real(h)
+        h_imag = torch.imag(h)
+        h_combined = torch.cat([h_real, h_imag], dim=1)  # [bs, 8, 32, 144]
+        
+        # 应用均衡器
+        h_eq = self.equalizer(h_combined)  # [bs, 8, 32, 144]
+        
+        # 将y扩展到与h相同的维度
+        y_real = torch.real(y)
+        y_imag = torch.imag(y)
+        y_combined = torch.cat([y_real, y_imag], dim=1)  # [bs, 8, 144]
+        y_expanded = y_combined.unsqueeze(2).expand(-1, -1, h.shape[2], -1)  # [bs, 8, 32, 144]
+        
+        # 简单的均衡操作（点乘）
+        y_eq = y_expanded * h_eq  # [bs, 8, 32, 144]
+        
+        return y_eq
 
     def forward(self, y, h, ctrl_bits, snr):
         # y: [bs, 4, 1, 144]
         # h: [bs, 4, 32, 1, 144]
+        # ctrl_bits: [bs, 5]
 
         y = y.squeeze(2) # [bs, 4, 144]
         h = h.squeeze(3) # [bs, 4, 32, 144]
-        y_real = torch.real(y)
-        y_imag = torch.imag(y)
-        y = torch.cat([y_real, y_imag], dim=1)
-        # y [bs, 8, 144]
+        
+        # 1. 处理控制比特
+        ctrl_features = self.ctrl_processor(ctrl_bits)  # [bs, 64]
+        ctrl_features = ctrl_features.unsqueeze(2).unsqueeze(3).expand(-1, -1, 32, self.num_data_subcarriers)  # [bs, 64, 32, 144]
+        
+        # 2. 信道特征提取
         h_real = torch.real(h)
         h_imag = torch.imag(h)
-        h = torch.cat([h_real, h_imag], dim=1)
-        # h [bs, 8, 32, 144]
-        y_expanded = y.unsqueeze(2).expand(-1, -1, h.shape[2], -1) # [bs, 8, 32, 144]
+        h_combined = torch.cat([h_real, h_imag], dim=1)  # [bs, 8, 32, 144]
+        channel_features = self.channel_processor(h_combined)  # [bs, 32, 1, 144]
+        channel_features = channel_features.expand(-1, -1, 32, -1)  # [bs, 32, 32, 144]
+        
+        # 3. 信道均衡处理
+        y_eq = self._channel_equalization(y, h)  # [bs, 8, 32, 144]
+        
+        # 4. 组合所有特征
+        y_real = torch.real(y)
+        y_imag = torch.imag(y)
+        y_combined = torch.cat([y_real, y_imag], dim=1)  # [bs, 8, 144]
+        y_expanded = y_combined.unsqueeze(2).expand(-1, -1, h.shape[2], -1)  # [bs, 8, 32, 144]
+        
+        # 拼接所有特征: 原始接收信号 + 均衡后的信号 + 信道特征 + 控制特征
+        x = torch.cat([y_expanded, y_eq, channel_features, ctrl_features], dim=1)  # [bs, 8+8+32+64, 32, 144] = [bs, 112, 32, 144]
 
-        # 正确的拼接
-        x = torch.cat([y_expanded,h], dim=1)
-        # -> [bs, 16, 32, 144]
+        # 5. 特征提取
+        x = self.feature_extractor(x)  # [bs, hidden_channels, 32, 144]
+        
+        # 6. 注意力机制
+        attention_weights = self.attention(x)  # [bs, hidden_channels, 32, 144]
+        x = x * attention_weights  # [bs, hidden_channels, 32, 144]
 
-        # 2. 卷积特征提取
-        x = self.conv_in(x)
-        # -> [bs, hidden_channels, 32, 144]
-        x = self.body(x)
-        # -> [bs, hidden_channels, 32, 144]
-        x = self.conv_out(x)
-        # -> [bs, 1, 32, 144]
+        # 7. 输出层
+        x = self.conv_out(x)  # [bs, 1, 32, 144]
 
-        llr = x.flatten(1)
+        llr = x.flatten(1)  # [bs, 32*144] = [bs, 4608]
 
         return llr
