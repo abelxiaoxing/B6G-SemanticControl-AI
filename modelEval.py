@@ -95,9 +95,9 @@ H_train = np.load('./data/H_train.npy')
 #=======================================================================================================================
 # 模型加载
 model = link_train()
-model._encoder.load_state_dict(torch.load('modelSubmit/encoder.pth'))
-model._transmitter.load_state_dict(torch.load('modelSubmit/transmitter.pth'))
-model._receiver.load_state_dict(torch.load('modelSubmit/receiver.pth'))
+model._encoder.load_state_dict(torch.load('submit_pt/modelSubmit/encoder.pth'))
+model._transmitter.load_state_dict(torch.load('submit_pt/modelSubmit/transmitter.pth'))
+model._receiver.load_state_dict(torch.load('submit_pt/modelSubmit/receiver.pth'))
 #=======================================================================================================================
 #=======================================================================================================================
 # 测试

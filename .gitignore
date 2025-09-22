@@ -2,3 +2,5 @@
 data/
 submit_pt/modelSubmit/
 .venv/
+.claude/
+.spec-workflow/

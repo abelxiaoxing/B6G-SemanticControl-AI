@@ -154,7 +154,7 @@ H_train = np.load('./data/H_train.npy')
 # (22000, 4, 32, 1, 144)
 
 # 创建数据集和数据加载器
-NUM_TRAINING_SAMPLES = 100000
+NUM_TRAINING_SAMPLES = 10000
 dataset = ChannelDataset(H_train, NUM_TRAINING_SAMPLES)
 BATCH_SIZE = 32
 
