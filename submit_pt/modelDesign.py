@@ -295,11 +295,9 @@ class Encoder(torch.nn.Module):
 
 
     def forward(self, h, snr):
-        # 根据h和snr切换方案
-        # 方案1
         # [bs, 4, 32, 1, 144]
-        h_real = torch.real(h).squeeze()
-        h_imag = torch.imag(h).squeeze()
+        h_real = torch.real(h).squeeze(-2)  # [bs, 4, 32, 144]
+        h_imag = torch.imag(h).squeeze(-2)  # [bs, 4, 32, 144]
         h = torch.cat([h_real, h_imag], dim=-1)
         # [bs, 4, 32, 288]
         h = self.conv_in(h)

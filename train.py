@@ -54,17 +54,17 @@ class ChannelDataset(torch.utils.data.Dataset):
         # 生成随机数据
         b_data = torch.randint(0, 2, (NUM_MAX_BITS,), dtype=torch.float32)
         
-        # 生成指定范围内的随机信噪比
-        snr_dl = torch.randn(1) * (SNR_DL_RANGE[1] - SNR_DL_RANGE[0]) + SNR_DL_RANGE[0]
-        snr_ul = torch.randn(1) * (SNR_UL_RANGE[1] - SNR_UL_RANGE[0]) + SNR_UL_RANGE[0]
+        # # 生成指定范围内的随机信噪比
+        # snr_dl = torch.randn(1) * (SNR_DL_RANGE[1] - SNR_DL_RANGE[0]) + SNR_DL_RANGE[0]
+        # snr_ul = torch.randn(1) * (SNR_UL_RANGE[1] - SNR_UL_RANGE[0]) + SNR_UL_RANGE[0]
 
-        # 转换为标量
-        snr_dl = torch.tensor(snr_dl.item(), dtype=torch.float32)
-        snr_ul = torch.tensor(snr_ul.item(), dtype=torch.float32)
+        # # 转换为标量
+        # snr_dl = torch.tensor(snr_dl.item(), dtype=torch.float32)
+        # snr_ul = torch.tensor(snr_ul.item(), dtype=torch.float32)
 
-        # # 使用固定的高信噪比进行训练
-        # snr_dl = torch.tensor(100.0, dtype=torch.float32)
-        # snr_ul = torch.tensor(100.0, dtype=torch.float32)
+        # 使用固定的高信噪比进行训练
+        snr_dl = torch.tensor(100.0, dtype=torch.float32)
+        snr_ul = torch.tensor(100.0, dtype=torch.float32)
 
         h_tensor = torch.tensor(h_sample, dtype=torch.complex64)
         return h_tensor, b_data, snr_dl, snr_ul
