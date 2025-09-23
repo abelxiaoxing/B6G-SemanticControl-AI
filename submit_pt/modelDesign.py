@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
-
+from einops import rearrange
 
 class LowerBound(torch.autograd.Function):
     @staticmethod
@@ -285,29 +285,35 @@ class Encoder(torch.nn.Module):
         super(Encoder, self).__init__()
         self.hidden_channels = 16
         # forward
-        self.conv_in = BasicConv(4, self.hidden_channels, kernel_size = 1, stride= 1)
+        self.conv_in = BasicConv(8, self.hidden_channels, kernel_size = 1, stride= 1)
         self.conv_body = nn.Sequential(
             CRBlock(self.hidden_channels),
             CRBlock(self.hidden_channels)
         )
         self.conv_out = nn.Conv2d(self.hidden_channels, num_rx_ant, kernel_size=3, padding=1)
-        self.linear = nn.Linear(num_tx_ant*num_data_subcarriers*num_rx_ant*2, num_re)
+        self.linear = nn.Linear(num_tx_ant*num_data_subcarriers*num_rx_ant, num_re)
 
 
     def forward(self, h, snr):
-        # [bs, 4, 32, 1, 144]
+        '''
+        input
+            h: [bs, 4, 32, 1, 144]
+            snr: [bs, 1]
+        return: 
+            x: [bs, 96]
+        '''
         h_real = torch.real(h).squeeze(-2)  # [bs, 4, 32, 144]
         h_imag = torch.imag(h).squeeze(-2)  # [bs, 4, 32, 144]
-        h = torch.cat([h_real, h_imag], dim=-1)
-        # [bs, 4, 32, 288]
+        h = torch.cat([h_real, h_imag], dim=1)
+        # [bs, 8, 32, 144]
         h = self.conv_in(h)
-        # [bs, hidden_channels, 32, 288]
+        # [bs, hidden_channels, 32, 144]
         h = self.conv_body(h)
-        # [bs, hidden_channels, 32, 288]
+        # [bs, hidden_channels, 32, 144]
         h = self.conv_out(h)
-        # [bs, 4, 32, 288]
+        # [bs, 4, 32, 144]
         h = h.flatten(1)
-        # [bs, 4*32*288]
+        # [bs, 4*32*144]
         h = self.linear(h)
         # [bs, 96]
         return h
@@ -319,24 +325,14 @@ class Transmitter(torch.nn.Module):
         self._num_data_subcarriers = num_data_subcarriers
         self._num_data_symbols = num_data_symbols
         feedback_dim = 96
-        ctrl_bits = 5
+        self.ctrl_bits = 5
         num_bits = num_tx_ant * num_data_subcarriers * num_data_symbols
         
         # 信道状态信息处理网络
-        self.channel_processor = nn.Sequential(
-            nn.Linear(feedback_dim * 2, 384),  # 实部和虚部
-            nn.ReLU(),
-            nn.Linear(384, 384)
-        )
+        self.channel_processor = nn.Linear(feedback_dim * 2, 384)
         
         # MIMO预编码模块 - 基于信道信息生成预编码矩阵
-        self.precoding_net = nn.Sequential(
-            nn.Linear(384, 768),
-            nn.ReLU(),
-            nn.Linear(768, 1536),
-            nn.ReLU(),
-            nn.Linear(1536, num_tx_ant * num_tx_ant * 2)  # 实部和虚部
-        )
+        self.precoding_net = nn.Linear(384, num_tx_ant * num_tx_ant * 2)  # 实部和虚部
         
         # 自适应调制编码模块
         self.modulation_head = nn.Sequential(
@@ -360,7 +356,7 @@ class Transmitter(torch.nn.Module):
         # 控制位生成网络 - 改进的实现
         # 输入维度: num_bits + 2*feedback_dim
         self._ctrl_head = nn.Linear(num_bits + 2*feedback_dim, 64)
-        self._ctrl_head2 = nn.Linear(64, ctrl_bits)
+        self._ctrl_head2 = nn.Linear(64, self.ctrl_bits)
         
         # 主网络处理输入
         self.conv_embedding_bit = nn.Sequential(
@@ -393,21 +389,27 @@ class Transmitter(torch.nn.Module):
         # 分离实部和虚部
         precoding_real = precoding_weights[:, :self._num_tx_ant*self._num_tx_ant]
         precoding_imag = precoding_weights[:, self._num_tx_ant*self._num_tx_ant:]
-        
+
         # 重塑为矩阵
         precoding_matrix_real = precoding_real.view(-1, self._num_tx_ant, self._num_tx_ant)
         precoding_matrix_imag = precoding_imag.view(-1, self._num_tx_ant, self._num_tx_ant)
         precoding_matrix = torch.complex(precoding_matrix_real, precoding_matrix_imag)
-        
-        # 使用SVD确保功率约束
-        U, S, Vh = torch.linalg.svd(precoding_matrix, full_matrices=False)
-        # 限制奇异值以满足功率约束
-        S_normalized = S.to(torch.complex64) / (torch.norm(S, dim=-1, keepdim=True) + 1e-8)
-        precoding_matrix_normalized = U @ torch.diag_embed(S_normalized) @ Vh
-        
-        return precoding_matrix_normalized
+
+        # 简单的功率归一化
+        power = torch.sum(torch.abs(precoding_matrix) ** 2, dim=(-2, -1), keepdim=True)
+        precoding_matrix = precoding_matrix / torch.sqrt(power + 1e-8)
+
+        return precoding_matrix
 
     def forward(self, bits, feedback_info, snr):
+        '''
+        INPUT:
+            bits: [bs, 4608]
+            channel_info: [bs, 96]
+        RETURN:
+            X:[bs, 32, 144, 1]
+        '''
+
         batch_size = bits.shape[0]
         original_bits = bits  # 保存原始bits用于控制位生成
         
@@ -434,7 +436,7 @@ class Transmitter(torch.nn.Module):
         bits = bits.transpose(1, 2) # [bs, 4608, 96]
         bits = self.transformer(bits) # [bs, 4608, 96]
 
-        # 信道信息处理 - 保持原始维度，不需要transpose
+        # 信道信息处理
         feedback_info_stacked = torch.stack([torch.real(feedback_info), torch.imag(feedback_info)], dim=-1) # [bs, 96, 2]
         # 使用自适应平均池化代替fc_embedding_channel
         feedback_info_embedded = torch.mean(feedback_info_stacked, dim=-1)  # [bs, 96]

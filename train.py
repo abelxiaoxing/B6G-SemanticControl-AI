@@ -54,17 +54,17 @@ class ChannelDataset(torch.utils.data.Dataset):
         # 生成随机数据
         b_data = torch.randint(0, 2, (NUM_MAX_BITS,), dtype=torch.float32)
         
-        # # 生成指定范围内的随机信噪比
-        # snr_dl = torch.randn(1) * (SNR_DL_RANGE[1] - SNR_DL_RANGE[0]) + SNR_DL_RANGE[0]
-        # snr_ul = torch.randn(1) * (SNR_UL_RANGE[1] - SNR_UL_RANGE[0]) + SNR_UL_RANGE[0]
+        # 生成指定范围内的随机信噪比
+        snr_dl = torch.randn(1) * (SNR_DL_RANGE[1] - SNR_DL_RANGE[0]) + SNR_DL_RANGE[0]
+        snr_ul = torch.randn(1) * (SNR_UL_RANGE[1] - SNR_UL_RANGE[0]) + SNR_UL_RANGE[0]
+        
+        # 转换为标量
+        snr_dl = torch.tensor(snr_dl.item(), dtype=torch.float32)
+        snr_ul = torch.tensor(snr_ul.item(), dtype=torch.float32)
 
-        # # 转换为标量
-        # snr_dl = torch.tensor(snr_dl.item(), dtype=torch.float32)
-        # snr_ul = torch.tensor(snr_ul.item(), dtype=torch.float32)
-
-        # 使用固定的高信噪比进行训练
-        snr_dl = torch.tensor(100.0, dtype=torch.float32)
-        snr_ul = torch.tensor(100.0, dtype=torch.float32)
+        # # 使用固定的高信噪比进行训练
+        # snr_dl = torch.tensor(100.0, dtype=torch.float32)
+        # snr_ul = torch.tensor(100.0, dtype=torch.float32)
 
         h_tensor = torch.tensor(h_sample, dtype=torch.complex64)
         return h_tensor, b_data, snr_dl, snr_ul
@@ -93,9 +93,11 @@ class link_train(nn.Module):
         # 上行链路归一化
         energy = torch.mean(torch.abs(U) ** 2, dim=1, keepdim=True)
         U = U / torch.sqrt(energy)
-        # 上行链路信道
+        # 上行链路信道 - 添加数值稳定性保护
+        snr_ul = torch.clamp(snr_ul, min=-30.0, max=100.0)  # 限制信噪比范围
         g = torch.complex(torch.randn_like(U, dtype=torch.float32) / np.sqrt(2), torch.randn_like(U, dtype=torch.float32) / np.sqrt(2))
-        n_ul = g * torch.sqrt(torch.reshape(10 ** (-snr_ul / 10.0), [-1, 1]))
+        noise_power = torch.clamp(torch.reshape(10 ** (-snr_ul / 10.0), [-1, 1]), max=100.0)  # 限制噪声功率
+        n_ul = g * torch.sqrt(noise_power)
         I = U + n_ul
 
         # 下行链路传输
@@ -106,11 +108,13 @@ class link_train(nn.Module):
         # 下行链路归一化
         energy = torch.mean(torch.sum(torch.abs(X) ** 2, dim=1, keepdim=True), dim=(1, 2, 3), keepdim=True)
         X = X / torch.sqrt(energy)
-        # 下行链路信道
+        # 下行链路信道 - 添加数值稳定性保护
+        snr_dl = torch.clamp(snr_dl, min=-30.0, max=100.0)  # 限制信噪比范围
         X = X.unsqueeze(1)
         Y = torch.sum(H * X, dim=2)
         g = torch.complex(torch.randn_like(Y, dtype=torch.float32) / np.sqrt(2), torch.randn_like(Y, dtype=torch.float32) / np.sqrt(2))
-        n_dl = g * torch.sqrt(torch.reshape(10 ** (-snr_dl / 10.0), [-1, 1, 1, 1]))
+        noise_power_dl = torch.clamp(torch.reshape(10 ** (-snr_dl / 10.0), [-1, 1, 1, 1]), max=100.0)  # 限制噪声功率
+        n_dl = g * torch.sqrt(noise_power_dl)
         Y = Y + n_dl
         # 下行链路接收
         c_data = self._receiver(Y, H, b_ctrl, snr_dl)
@@ -154,7 +158,7 @@ H_train = np.load('./data/H_train.npy')
 # (22000, 4, 32, 1, 144)
 
 # 创建数据集和数据加载器
-NUM_TRAINING_SAMPLES = 10000
+NUM_TRAINING_SAMPLES = 100000
 dataset = ChannelDataset(H_train, NUM_TRAINING_SAMPLES)
 BATCH_SIZE = 32
 
@@ -188,6 +192,7 @@ for epoch in range(NUM_EPOCHS):
     model.train()
     total_loss = 0.0
     total_acc = 0.0
+    comm_scores = []  # 用于存储每个batch的comm_score
     num_batches = 0
 
     # 创建进度条 (只在主进程中显示)
@@ -228,25 +233,35 @@ for epoch in range(NUM_EPOCHS):
             optimizer.step()
             lr_scheduler.step()
 
-        # 计算准确率
+        # 计算准确率和通信系统评分
         acc = ((llr >= 0).float() == b_data.float()).sum() / (llr.shape[0] * llr.shape[1])
+
+        # 计算与modelEval.py一致的通信系统评分
+        batch_size = b_data.shape[0]
+        B_max = b_data.shape[1]  # 最大比特数 (4608)
+        B = llr.shape[1]  # 实际传输比特数
+        B_c = torch.sum(((llr >= 0).float() == b_data[:, :B]).float())
+        # 与modelEval.py标准一致的计算方式（考虑batch_size影响）
+        comm_score = 100.0 * (B_c / batch_size + ((B_max - B) * 0.5)) / B_max
 
         total_loss += loss.item()
         total_acc += acc.item()
+        comm_scores.append(comm_score.item())  # 存储每个batch的comm_score
         num_batches += 1
 
         # 更新进度条
         if is_main_process:
             progress.update(train_task, advance=1,
-                          description=f"[green]Epoch {epoch+1}/{NUM_EPOCHS}[/green] - Loss: {loss.item():.4f}, Acc: {acc.item():.4f}")
+                          description=f"[green]Epoch {epoch+1}/{NUM_EPOCHS}[/green] - Loss: {loss.item():.4f}, Acc: {acc.item():.4f}, CommScore: {comm_score.item():.2f}")
 
     # 完成一个epoch后计算平均值
     avg_loss = total_loss / num_batches
     avg_acc = total_acc / num_batches
+    avg_comm_score = sum(comm_scores) / len(comm_scores)  # 正确计算comm_score平均值
 
     # 显示epoch结果
     if is_main_process:
-        rich_print(f'[bold green]Epoch [{epoch+1}/{NUM_EPOCHS}] finished.[/bold green] Average Loss: {avg_loss:.4f}, Average Acc: {avg_acc:.4f}')
+        rich_print(f'[bold green]Epoch [{epoch+1}/{NUM_EPOCHS}] finished.[/bold green] Average Loss: {avg_loss:.4f}, Average Acc: {avg_acc:.4f}, Average CommScore: {avg_comm_score:.2f}')
 
     # 确保进度条正确关闭
     if progress:
