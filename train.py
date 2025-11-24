@@ -157,6 +157,8 @@ setup_seed(3407, rank)
 H_train = np.load('./data/H_train.npy')
 # (22000, 4, 32, 1, 144)
 
+# 训练参数
+NUM_EPOCHS = 5
 # 创建数据集和数据加载器
 NUM_TRAINING_SAMPLES = 100000
 dataset = ChannelDataset(H_train, NUM_TRAINING_SAMPLES)
@@ -169,8 +171,6 @@ if 'RANK' in os.environ:
 else:
     dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=16)
 
-# 训练参数
-NUM_EPOCHS = 5
 
 # 模型、优化器和损失函数
 model = link_train().to(device)
