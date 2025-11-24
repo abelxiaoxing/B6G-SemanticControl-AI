@@ -1,4 +1,6 @@
 ### 竞赛任务：6G/B6G 内生AI "控制语义"系统设计
+#### 数据集下载
++ [百度云B6G-SemanticControl-数据集](https://pan.baidu.com/s/1KAUA0icjfUMqb4SmVtCohA?pwd=abel)
 
 #### **1. 核心目标 (Core Objective)**
 
